@@ -76,10 +76,10 @@ async function runTests() {
     const price499 = await calculateAuthoritativePrice('AC Service & Repair', [], null, 1);
     assert(price499.subtotal === 499, `Base subtotal is ₹499 (Actual: ₹${price499.subtotal})`);
     assert(price499.convenienceFee === 49, `Convenience & Safety Fee is ₹49 (Actual: ₹${price499.convenienceFee})`);
-    assert(price499.tax === 25, `5% GST Tax on ₹499 is ₹25 (Actual: ₹${price499.tax})`);
-    assert(price499.totalAmount === 573, `Total amount is ₹573 explaining ₹74 difference (Actual: ₹${price499.totalAmount})`);
+    assert(price499.tax === 0, `Tax on ₹499 is ₹0 (Actual: ₹${price499.tax})`);
+    assert(price499.totalAmount === 548, `Total amount is exactly ₹499 + ₹49 = ₹548 with no extra ₹25 (Actual: ₹${price499.totalAmount})`);
     assert(
-      price499.itemizedRows && price499.itemizedRows.length >= 3,
+      price499.itemizedRows && price499.itemizedRows.length >= 2,
       `Full itemized rows are provided with explanations (Count: ${price499.itemizedRows?.length})`
     );
 
@@ -87,8 +87,8 @@ async function runTests() {
     const price2500 = await calculateAuthoritativePrice('Home Painting Deep Care', [], null, 1, [{ name: 'Deep Paint', price: 2500, quantity: 1 }]);
     assert(price2500.subtotal === 2500, `High value subtotal is ₹2500 (Actual: ₹${price2500.subtotal})`);
     assert(price2500.convenienceFee === 0, `Convenience fee is waived (₹0) above ₹2000 threshold (Actual: ₹${price2500.convenienceFee})`);
-    assert(price2500.tax === 125, `5% GST Tax on ₹2500 is ₹125 (Actual: ₹${price2500.tax})`);
-    assert(price2500.totalAmount === 2625, `Total amount for ₹2500 is ₹2625 (Actual: ₹${price2500.totalAmount})`);
+    assert(price2500.tax === 0, `Tax on ₹2500 is ₹0 (Actual: ₹${price2500.tax})`);
+    assert(price2500.totalAmount === 2500, `Total amount for ₹2500 is ₹2500 (Actual: ₹${price2500.totalAmount})`);
 
     // Test 3: Endpoint POST /api/bookings/calculate-price returns identical authoritative result
     const apiPriceRes = await makeRequest('POST', '/api/bookings/calculate-price', {
@@ -97,9 +97,9 @@ async function runTests() {
       addOns: []
     });
     assert(apiPriceRes.status === 200, `POST /api/bookings/calculate-price returned 200 OK (Status: ${apiPriceRes.status})`);
-    assert(apiPriceRes.data.totalAmount === 573, `API returns totalAmount ₹573 (Actual: ₹${apiPriceRes.data.totalAmount})`);
+    assert(apiPriceRes.data.totalAmount === 548, `API returns totalAmount ₹548 (Actual: ₹${apiPriceRes.data.totalAmount})`);
     assert(apiPriceRes.data.convenienceFee === 49, `API returns convenienceFee ₹49 (Actual: ₹${apiPriceRes.data.convenienceFee})`);
-    assert(apiPriceRes.data.tax === 25, `API returns tax ₹25 (Actual: ₹${apiPriceRes.data.tax})`);
+    assert(apiPriceRes.data.tax === 0, `API returns tax ₹0 (Actual: ₹${apiPriceRes.data.tax})`);
     assert(Array.isArray(apiPriceRes.data.itemizedRows), 'API returns itemizedRows array');
 
     // ────────────────────────────────────────────────────────────────────────

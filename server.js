@@ -1119,6 +1119,15 @@ function setupWebSocketServer(httpServer) {
           // Enqueue exactly ONE durable high-priority push notification for receiver device wakeup
           // Strictly avoid sending incoming-call notification to caller
           if (receiverId && String(receiverId) !== String(user.sub) && String(receiverId) !== String(user.id) && String(receiverId) !== String(user.customId)) {
+            sendIncomingCallPush({
+              receiverId,
+              receiverRole: isCustomer ? 'worker' : 'customer',
+              callSessionId: callSession.callSessionId,
+              bookingId: booking.customId || booking.id,
+              callerId: user.sub,
+              callerName: user.name,
+              callerRole: user.role,
+            });
             try {
               createAndDispatchNotification({
                 recipientId: receiverId,
@@ -2048,17 +2057,64 @@ async function logFinancialAudit(event, bookingId, actorId, actorRole, amount, d
   return logEntry;
 }
 
-async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode = null, quantity = 1, cartItems = [], customerId = null) {
+async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode = null, quantity = 1, cartItems = [], customerId = null, selectedPackage = null) {
   let basePrice = 499;
   let itemSubtotal = 0;
   let serviceDisplayName = serviceName;
   let qty = Math.max(1, Math.min(10, parseInt(quantity || '1', 10)));
+  let packageSnapshot = {
+    id: 'standard',
+    name: 'Standard Service',
+    basePrice: 499,
+    priceExtra: 0,
+    totalPrice: 499,
+  };
 
   if (Array.isArray(cartItems) && cartItems.length > 0) {
-    itemSubtotal = cartItems.reduce((acc, it) => acc + (Number(it.price) || 499) * (Number(it.quantity) || 1), 0);
-    basePrice = cartItems[0]?.price || 499;
-    serviceDisplayName = cartItems.map(it => it.serviceName || it.name).join(', ');
-    qty = cartItems.reduce((acc, it) => acc + (Number(it.quantity) || 1), 0);
+    let calculatedItemSubtotal = 0;
+    const validatedCartItems = [];
+    for (const it of cartItems) {
+      let itSrv = await getCachedService(it.serviceId || it.serviceName || it.name);
+      if (!itSrv) {
+        itSrv = await Service.findOne({
+          $or: [
+            { customId: it.serviceId },
+            { name: new RegExp(`^${it.serviceName || it.name}$`, 'i') },
+            { _id: /^[0-9a-fA-F]{24}$/.test(it.serviceId || '') ? it.serviceId : null },
+          ].filter(Boolean),
+        });
+      }
+      const itemBase = itSrv ? (itSrv.finalPrice || itSrv.priceNum || 499) : (Number(it.basePrice || it.price) || 499);
+      const isDeep = it.packageId === 'deep_inspection' ||
+        (it.packageName && /deep inspection/i.test(it.packageName)) ||
+        (it.optionTitle && /deep inspection/i.test(it.optionTitle)) ||
+        (selectedPackage && (selectedPackage.id === 'deep_inspection' || /deep inspection/i.test(selectedPackage.name || '')));
+      const extra = isDeep
+        ? (itSrv && typeof itSrv.deepInspectionExtra === 'number' ? itSrv.deepInspectionExtra : (selectedPackage?.priceExtra || 300))
+        : (it.priceExtra !== undefined ? Number(it.priceExtra) : (selectedPackage?.priceExtra ? Number(selectedPackage.priceExtra) : 0));
+      const unitTotal = itemBase + extra;
+      const itQty = Math.max(1, Math.min(10, Number(it.quantity) || 1));
+      calculatedItemSubtotal += unitTotal * itQty;
+      validatedCartItems.push({
+        ...it,
+        basePrice: itemBase,
+        priceExtra: extra,
+        price: unitTotal,
+        packageId: isDeep ? 'deep_inspection' : (it.packageId || selectedPackage?.id || 'standard'),
+        packageName: isDeep ? 'Deep Inspection & Repair' : (it.packageName || selectedPackage?.name || 'Standard Service'),
+      });
+    }
+    itemSubtotal = calculatedItemSubtotal;
+    basePrice = validatedCartItems[0]?.basePrice || 499;
+    serviceDisplayName = validatedCartItems.map(it => it.serviceName || it.name).join(', ');
+    qty = validatedCartItems.reduce((acc, it) => acc + (Number(it.quantity) || 1), 0);
+    packageSnapshot = {
+      id: validatedCartItems[0]?.packageId || (selectedPackage?.id || 'standard'),
+      name: validatedCartItems[0]?.packageName || (selectedPackage?.name || 'Standard Service'),
+      basePrice: validatedCartItems[0]?.basePrice || 499,
+      priceExtra: validatedCartItems[0]?.priceExtra || 0,
+      totalPrice: validatedCartItems[0]?.price || 499,
+    };
   } else {
     let serviceObj = await getCachedService(serviceName);
     if (!serviceObj) {
@@ -2067,9 +2123,37 @@ async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode 
       });
     }
 
-    basePrice = serviceObj ? serviceObj.priceNum : 499;
-    itemSubtotal = basePrice * qty;
+    basePrice = serviceObj ? (serviceObj.finalPrice || serviceObj.priceNum || 499) : 499;
+    const isDeep = Boolean(
+      (selectedPackage && (selectedPackage.id === 'deep_inspection' || /deep inspection/i.test(selectedPackage.name || ''))) ||
+      (/deep inspection/i.test(String(serviceName || '')))
+    );
+    const extra = isDeep
+      ? (serviceObj && typeof serviceObj.deepInspectionExtra === 'number' ? serviceObj.deepInspectionExtra : (selectedPackage?.priceExtra || 300))
+      : (selectedPackage?.priceExtra ? Number(selectedPackage.priceExtra) : 0);
+    const unitPrice = basePrice + extra;
+    itemSubtotal = unitPrice * qty;
     if (serviceObj) serviceDisplayName = serviceObj.name;
+    packageSnapshot = {
+      id: isDeep ? 'deep_inspection' : (selectedPackage?.id || 'standard'),
+      name: isDeep ? 'Deep Inspection & Repair' : (selectedPackage?.name || 'Standard Service'),
+      basePrice,
+      priceExtra: extra,
+      totalPrice: unitPrice,
+      description: isDeep
+        ? 'Comprehensive multi-point diagnostics, detailed surface & component wear assessment, and precision repairs.'
+        : (selectedPackage?.description || 'Basic diagnostic, standard service execution, cleanup, and warranty verification.'),
+      inclusions: isDeep
+        ? [
+            ...(serviceObj?.inclusions || ['Professional diagnostic', 'Standard service & cleanup']),
+            'Multi-point deep diagnostic inspection',
+            'Wear & component degradation assessment',
+            'Precision calibration & repair service',
+          ]
+        : (serviceObj?.inclusions || ['Professional diagnostic', 'Standard service & cleanup', 'Genuine components warranty']),
+      exclusions: serviceObj?.exclusions || ['Major spare parts replacements'],
+      duration: serviceObj?.duration || (isDeep ? '75 mins' : '45 mins'),
+    };
   }
 
   let addOnsTotal = 0;
@@ -2086,20 +2170,18 @@ async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode 
 
   let convenienceFeeDefault = 49;
   let freeDeliveryThreshold = 2000;
-  let taxRatePercent = 5;
 
   try {
     const settings = await PlatformSetting.findOne({ key: 'global_config' }).lean();
     if (settings) {
       if (typeof settings.convenienceFee === 'number') convenienceFeeDefault = settings.convenienceFee;
       if (typeof settings.freeDeliveryThreshold === 'number') freeDeliveryThreshold = settings.freeDeliveryThreshold;
-      if (typeof settings.taxRatePercent === 'number') taxRatePercent = settings.taxRatePercent;
     }
   } catch (_) {}
 
   const subtotal = itemSubtotal + addOnsTotal;
   const convenienceFee = subtotal === 0 ? 0 : (subtotal >= freeDeliveryThreshold ? 0 : convenienceFeeDefault);
-  const tax = Math.round(subtotal * (taxRatePercent / 100)); // GST on home services
+  const tax = 0; // Tax/GST removed per customer pricing rule: Final Amount = Service Base Price + Package Extra + Convenience & Safety Fee - Valid Discount
 
   let discount = 0;
   let appliedCoupon = null;
@@ -2117,7 +2199,7 @@ async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode 
     }
   }
 
-  const totalAmount = Math.max(0, subtotal + convenienceFee + tax - discount);
+  const totalAmount = Math.max(0, subtotal + convenienceFee - discount);
 
   const itemizedRows = [
     { key: 'item_total', label: 'Item Total', amount: subtotal, formattedAmount: `₹${subtotal}`, type: 'base' },
@@ -2141,16 +2223,6 @@ async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode 
       tooltip: `Waived for orders of ₹${freeDeliveryThreshold} and above`
     });
   }
-  if (tax > 0) {
-    itemizedRows.push({
-      key: 'taxes',
-      label: `Taxes & GST (${taxRatePercent}%)`,
-      amount: tax,
-      formattedAmount: `₹${tax}`,
-      type: 'tax',
-      tooltip: `${taxRatePercent}% GST on home services under Indian tax regulations`
-    });
-  }
   if (discount > 0) {
     itemizedRows.push({
       key: 'discount',
@@ -2171,6 +2243,8 @@ async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode 
   return {
     serviceName: serviceDisplayName || serviceName,
     basePrice,
+    packageExtra: packageSnapshot.priceExtra,
+    package: packageSnapshot,
     quantity: qty,
     itemSubtotal,
     addOns: validatedAddOns,
@@ -2180,9 +2254,9 @@ async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode 
     convenienceFeeLabel: 'Convenience & Safety Fee',
     isConvenienceFeeWaived: convenienceFee === 0 && subtotal > 0,
     convenienceFeeThreshold: freeDeliveryThreshold,
-    taxRatePercent,
-    tax,
-    taxLabel: `Taxes & GST (${taxRatePercent}%)`,
+    taxRatePercent: 0,
+    tax: 0,
+    taxLabel: 'Taxes & GST (0%)',
     discount,
     couponCode: appliedCoupon,
     additionalApprovedWork: 0,
@@ -2321,7 +2395,7 @@ async function optionalAuth(req, res, next) {
 // Authoritative Price Calculation Endpoint (Public & Authenticated)
 app.post(['/api/bookings/calculate-price', '/api/pricing/calculate'], optionalAuth, async (req, res) => {
   try {
-    const { service, serviceName, serviceId, quantity = 1, addOns = [], couponCode = null, cartItems = [] } = req.body;
+    const { service, serviceName, serviceId, quantity = 1, addOns = [], couponCode = null, cartItems = [], selectedPackage = null } = req.body;
     const effectiveService = service || serviceName || serviceId || (cartItems && cartItems[0] ? (cartItems[0].serviceName || cartItems[0].name) : 'AC Service & Repair');
     const customerId = req.auth?.sub || null;
 
@@ -2331,7 +2405,8 @@ app.post(['/api/bookings/calculate-price', '/api/pricing/calculate'], optionalAu
       couponCode,
       quantity,
       cartItems,
-      customerId
+      customerId,
+      selectedPackage
     );
 
     return res.status(200).json({
@@ -6066,6 +6141,7 @@ async function handleCreateBooking(req, res) {
     couponCode,
     paymentMethod,
     clientBookingKey,
+    selectedPackage,
   } = req.body;
 
   if (!service && (!Array.isArray(cartItems) || cartItems.length === 0)) {
@@ -6190,7 +6266,7 @@ async function handleCreateBooking(req, res) {
   }
 
   const effectiveServiceName = service || (cartItems && cartItems[0] ? (cartItems[0].serviceName || cartItems[0].name) : 'Home Service');
-  const priceBreakdown = await calculateAuthoritativePrice(effectiveServiceName, addOns, couponCode, quantity, cartItems, req.auth.sub);
+  const priceBreakdown = await calculateAuthoritativePrice(effectiveServiceName, addOns, couponCode, quantity, cartItems, req.auth.sub, selectedPackage);
   const authoritativePrice = `₹${priceBreakdown.totalAmount}`;
   const generatedOtp = String(Math.floor(1000 + Math.random() * 9000));
   const bookingId = `BK-${Date.now().toString().slice(-6)}${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -6388,6 +6464,14 @@ async function handleCreateBooking(req, res) {
     price: authoritativePrice,
     priceNum: priceBreakdown.totalAmount,
     priceBreakdown,
+    selectedPackage: priceBreakdown.package || selectedPackage || {
+      id: 'standard',
+      name: 'Standard Service',
+      basePrice: priceBreakdown.basePrice || 499,
+      priceExtra: priceBreakdown.packageExtra || 0,
+      totalPrice: (priceBreakdown.basePrice || 499) + (priceBreakdown.packageExtra || 0),
+    },
+    cartItems: Array.isArray(cartItems) ? cartItems : [],
     status: BOOKING_STATES.CONFIRMED,
     startOtp: generatedOtp,
     paymentStatus: 'PENDING',
@@ -9733,6 +9817,51 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
     },
   });
 });
+
+function sendIncomingCallPush({ receiverId, receiverRole, callSessionId, bookingId, callerId, callerName, callerRole }) {
+  if (!receiverId || !callSessionId) return;
+  const appType = (receiverRole === 'worker' || receiverRole === 'partner') ? 'partner' : 'customer';
+  fcmService.sendToUser(
+    receiverId,
+    {
+      title: `Incoming call from ${callerName || 'HomeStepIn'}`,
+      body: `Calling regarding Booking #${bookingId || ''}`,
+      data: {
+        type: 'INCOMING_CALL',
+        callSessionId: String(callSessionId),
+        callId: String(callSessionId),
+        bookingId: bookingId ? String(bookingId) : '',
+        callerId: String(callerId || ''),
+        callerName: String(callerName || 'HomeStepIn'),
+        callerRole: String(callerRole || ''),
+        receiverId: String(receiverId),
+        receiverRole: String(receiverRole || ''),
+        timestamp: String(Date.now()),
+      },
+    },
+    appType
+  ).catch(err => console.warn('[Direct Incoming Call FCM error]:', err.message));
+}
+
+function sendCallDismissPush(receiverId, receiverRole, callSessionId, bookingId, reason = 'ended') {
+  if (!receiverId || !callSessionId) return;
+  const appType = (receiverRole === 'worker' || receiverRole === 'partner') ? 'partner' : 'customer';
+  fcmService.sendToUser(
+    receiverId,
+    {
+      title: 'Call Ended',
+      body: '',
+      data: {
+        type: 'CALL_DISMISS',
+        callSessionId: String(callSessionId),
+        callId: String(callSessionId),
+        bookingId: bookingId ? String(bookingId) : '',
+        reason: String(reason),
+      },
+    },
+    appType
+  ).catch(() => {});
+}
 
 // 4. Accept In-App Call
 app.post('/api/bookings/:id/call/:callSessionId/accept', authRequired, async (req, res) => {
