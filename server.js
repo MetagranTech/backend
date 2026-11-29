@@ -17,9 +17,6 @@ const mongoose = require('mongoose');
 require('dotenv').config();
 
 const { connectDb, disconnectDb, getDbHealth } = require('./src/db');
-const { connectFinanceDb, disconnectFinanceDb, getFinanceDbHealth } = require('./src/financeDb');
-const financeService = require('./src/services/financeService');
-global.__hsiEnqueueFinanceCodEvent = financeService.enqueueCodCollectionEvent;
 const config = require('./src/config');
 const { seedDatabase } = require('./src/seed');
 
@@ -62,6 +59,9 @@ const {
   calculateWorkerPerformance,
   backfillLegacyCompletedBookings,
 } = require('./src/services/passportAndGuaranteeService');
+const warrantyService = require('./src/services/warrantyService');
+const complaintService = require('./src/services/complaintService');
+const financeService = require('./src/services/financeService');
 const { reverseGeocode, geocodeAddress, searchPlaces, searchNearby, calculateRouteAndETA } = require('./src/geo');
 const OtpChallenge = require('./src/models/OtpChallenge');
 const { sendOtpEmail, sendPasswordResetEmail, maskEmail, getEmailDeliveryEligibility, assertProductionSafety } = require('./src/services/emailService');
@@ -75,9 +75,9 @@ const {
   verifyOtpForUser,
 } = otpService;
 const oneSignalService = require('./src/services/oneSignalService');
-const fcmService = require('./src/services/fcmService');
 const resendService = require('./src/services/resendService');
 const couponService = require('./src/services/couponService');
+const razorpayService = require('./src/services/razorpayService');
 const reportingService = require('./src/services/reportingService');
 const cloudinaryService = require('./src/services/cloudinaryService');
 const { handleServiceImageUpload } = require('./src/middleware/serviceImageUpload');
@@ -667,8 +667,12 @@ function setupWebSocketServer(httpServer) {
       try {
         decoded = jwt.verify(rawToken, JWT_SECRET);
       } catch (err) {
-        ws.send(JSON.stringify({ type: 'error', code: 'INVALID_TOKEN', message: 'Authentication failed.' }));
-        return null;
+        try {
+          decoded = verifyAccess(rawToken);
+        } catch (err2) {
+          ws.send(JSON.stringify({ type: 'error', code: 'INVALID_TOKEN', message: 'Authentication failed.' }));
+          return null;
+        }
       }
 
       const userId = decoded.sub || decoded.id || decoded._id;
@@ -713,8 +717,12 @@ function setupWebSocketServer(httpServer) {
           return null;
         }
 
-        ws.user = decoded;
-        registerUserSockets(decoded, ws);
+        ws.user = { ...decoded, customId: dbUser.customId, _id: String(dbUser._id) };
+        registerUserSockets(ws.user, ws);
+        if (dbUser.customId) {
+          addSocketToRoom(`user_${dbUser.customId}`, ws);
+        }
+        addSocketToRoom(`user_${String(dbUser._id)}`, ws);
         if (dbUser && (decoded.role === 'worker' || decoded.role === 'partner')) {
           User.updateOne({ _id: dbUser._id }, { $set: { online: true } }).catch(() => {});
         }
@@ -722,8 +730,12 @@ function setupWebSocketServer(httpServer) {
         ws.send(JSON.stringify({ type: 'authenticated', user: decoded }));
         return decoded;
       } catch (err) {
-        ws.user = decoded;
-        registerUserSockets(decoded, ws);
+        ws.user = { ...decoded, customId: dbUser.customId, _id: String(dbUser._id) };
+        registerUserSockets(ws.user, ws);
+        if (dbUser.customId) {
+          addSocketToRoom(`user_${dbUser.customId}`, ws);
+        }
+        addSocketToRoom(`user_${String(dbUser._id)}`, ws);
         if (decoded && (decoded.role === 'worker' || decoded.role === 'partner')) {
           User.updateOne({ $or: [{ customId: userId }, { _id: userId }] }, { $set: { online: true } }).catch(() => {});
         }
@@ -745,7 +757,7 @@ function setupWebSocketServer(httpServer) {
       try {
         const data = JSON.parse(raw.toString());
 
-        if (data.type === 'auth') {
+        if (data.type === 'auth' || data.type === 'join') {
           await verifyAndRegisterWsUser(data.token);
           return;
         }
@@ -1205,8 +1217,7 @@ function setupWebSocketServer(httpServer) {
             session.status = 'CALL_CONNECTED';
             session.connectedAt = new Date();
             await session.save();
-            const maskId = (id) => (id ? `***${String(id).slice(-4)}` : 'none');
-            console.log(`[CALL_DIAG] callId=${session.callSessionId} event=call_accept caller=${maskId(session.callerId)} callee=${maskId(session.receiverId)} role=${user.role}`);
+            console.log(`[CALL_SIGNALING] callId=${session.callSessionId} action=accept user=${user.sub}`);
 
             // Suppress any remaining ringing push notification
             NotificationOutbox.updateMany(
@@ -1228,7 +1239,8 @@ function setupWebSocketServer(httpServer) {
               connectedAt: session.connectedAt.toISOString(),
             };
 
-            // Deduplicated broadcast to booking room + participant user aliases
+            // Broadcast to booking room AND all participant user aliases to guarantee delivery
+            broadcastToRoom(session.bookingId, connectedPayload);
             const participantIds = [
               session.callerId,
               session.receiverId,
@@ -1239,6 +1251,13 @@ function setupWebSocketServer(httpServer) {
               booking?.provider,
             ].filter(Boolean);
             broadcastToUsers(participantIds, connectedPayload);
+            sendCallDismissPush(
+              session.receiverId,
+              session.receiverRole,
+              session.callSessionId,
+              session.bookingId,
+              'accepted'
+            );
           }
           return;
         }
@@ -1264,8 +1283,7 @@ function setupWebSocketServer(httpServer) {
               sdp: data.sdp,
               senderId: user.sub,
             };
-            const maskId = (id) => (id ? `***${String(id).slice(-4)}` : 'none');
-            console.log(`[CALL_DIAG] callId=${session.callSessionId} event=call_offer caller=${maskId(session.callerId)} callee=${maskId(session.receiverId)} sender=${maskId(user.sub)}`);
+            console.log(`[CALL_SIGNALING] callId=${session.callSessionId} action=offer sender=${user.sub} target=${targetId}`);
             const targetUser = await findUserByIdOrIdentifier(targetId);
             const targetAliases = new Set([String(targetId)]);
             if (targetUser) {
@@ -1300,8 +1318,7 @@ function setupWebSocketServer(httpServer) {
               sdp: data.sdp,
               senderId: user.sub,
             };
-            const maskId = (id) => (id ? `***${String(id).slice(-4)}` : 'none');
-            console.log(`[CALL_DIAG] callId=${session.callSessionId} event=call_answer caller=${maskId(session.callerId)} callee=${maskId(session.receiverId)} sender=${maskId(user.sub)}`);
+            console.log(`[CALL_SIGNALING] callId=${session.callSessionId} action=answer sender=${user.sub} target=${targetId}`);
             const targetUser = await findUserByIdOrIdentifier(targetId);
             const targetAliases = new Set([String(targetId)]);
             if (targetUser) {
@@ -1387,6 +1404,21 @@ function setupWebSocketServer(httpServer) {
             broadcastToRoom(session.bookingId, endPayload);
             broadcastToRoom(`user_${session.callerId}`, endPayload);
             broadcastToRoom(`user_${session.receiverId}`, endPayload);
+
+            sendCallDismissPush(
+              session.receiverId,
+              session.receiverRole,
+              session.callSessionId,
+              session.bookingId,
+              session.endReason
+            );
+            sendCallDismissPush(
+              session.callerId,
+              session.callerRole,
+              session.callSessionId,
+              session.bookingId,
+              session.endReason
+            );
           }
           return;
         }
@@ -1545,7 +1577,6 @@ function createRateLimiter(maxRequests = 100, windowMs = 60000) {
 }
 
 const authRateLimiter = createRateLimiter(process.env.AUTH_RATE_LIMIT ? parseInt(process.env.AUTH_RATE_LIMIT, 10) : 30, 60000);
-const financeRateLimiter = createRateLimiter(30, 60000);
 const generalRateLimiter = createRateLimiter(1000, 60000);
 
 app.use(generalRateLimiter);
@@ -1934,23 +1965,16 @@ async function processOutboxQueue() {
             }
           } catch (_) {}
 
-          const pushOpts = {
+          const dispatchPromise = oneSignalService.sendNotificationToUser(recipientId, {
             title: pushPayload.title,
             body: pushPayload.body,
             data: notificationData,
             sound: pushPayload.sound || 'default',
-          };
-          const dispatchPromise = (async () => {
-            const fcmRes = await fcmService.sendToUser(recipientId, pushOpts, appType).catch(() => null);
-            if (fcmRes && fcmRes.success && fcmRes.recipients > 0) {
-              return fcmRes;
-            }
-            return oneSignalService.sendNotificationToUser(recipientId, pushOpts, appType);
-          })();
+          }, appType);
 
           const dispatchResult = await Promise.race([
             dispatchPromise,
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Push provider dispatch timed out (10s)')), 10000)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('OneSignal provider dispatch timed out (10s)')), 10000)),
           ]);
 
           // Verification of Provider Acceptance:
@@ -2650,6 +2674,9 @@ function formatBooking(b, role = 'customer') {
     locationAccuracy: accuracy,
     price: b.price,
     priceNum: b.priceNum,
+    originalPriceNum: typeof b.originalPriceNum === 'number' ? b.originalPriceNum : (b.priceNum || 0),
+    approvedExtraAmount: typeof b.approvedExtraAmount === 'number' ? b.approvedExtraAmount : 0,
+    totalAmount: typeof b.priceNum === 'number' ? b.priceNum : (b.priceBreakdown?.totalAmount || 0),
     priceBreakdown: b.priceBreakdown,
     status: normStatus,
     // Customer owns the start OTP and provides it to worker on arrival
@@ -2658,9 +2685,13 @@ function formatBooking(b, role = 'customer') {
     workStartedAt: b.workStartedAt,
     finishedAt: b.finishedAt,
     quote: b.quote,
+    extraQuotes: Array.isArray(b.extraQuotes) ? b.extraQuotes : [],
     timeChangeRequest: b.timeChangeRequest || null,
     paymentStatus: b.paymentStatus,
     paymentMethod: b.paymentMethod || (b.paymentStatus && b.paymentStatus.includes('Cash') ? 'Cash on Service' : 'Pay Online'),
+    codCollectedAt: b.codCollectedAt || null,
+    codCollectedBy: b.codCollectedBy || null,
+    codConfirmedAmount: typeof b.codConfirmedAmount === 'number' ? b.codConfirmedAmount : null,
     rating: b.rating,
     review: b.review,
     providerIsVerified: b.providerIsVerified !== undefined ? b.providerIsVerified : Boolean(b.providerId),
@@ -4136,6 +4167,10 @@ function invalidateCatalogCache() {
   catalogCache.categoriesExp = 0;
   catalogCache.banners = null;
   catalogCache.bannersExp = 0;
+  if (typeof serviceCatalogCache !== 'undefined' && serviceCatalogCache.clear) {
+    serviceCatalogCache.clear();
+  }
+  serviceCatalogLoadedAt = 0;
 }
 
 app.get('/api/services', async (req, res) => {
@@ -4170,6 +4205,8 @@ app.get('/api/services', async (req, res) => {
       priceNum: s.priceNum || s.finalPrice || 0,
       discount: s.discount || 0,
       finalPrice: s.finalPrice || s.priceNum || 0,
+      deepInspectionExtra: typeof s.deepInspectionExtra === 'number' ? s.deepInspectionExtra : 300,
+      packages: Array.isArray(s.packages) ? s.packages : [],
       priceUnit: s.priceUnit || 'per service',
       minCharge: s.minCharge || 0,
       badge: s.badge || (s.popular ? 'POPULAR' : 'PRO'),
@@ -4177,10 +4214,10 @@ app.get('/api/services', async (req, res) => {
       featured: Boolean(s.featured),
       duration: s.duration,
       durationMinutes: s.durationMinutes || 45,
-      rating: s.ratingAvg || 4.8,
-      ratingAvg: s.ratingAvg || 4.8,
-      ratingCount: s.ratingCount || 45,
-      reviewsCount: s.ratingCount || 45,
+      rating: typeof s.ratingAvg === 'number' ? s.ratingAvg : null,
+      ratingAvg: typeof s.ratingAvg === 'number' ? s.ratingAvg : null,
+      ratingCount: typeof s.ratingCount === 'number' ? s.ratingCount : 0,
+      reviewsCount: typeof s.ratingCount === 'number' ? s.ratingCount : 0,
       description: s.description,
       detailedDescription: s.detailedDescription || s.description,
       highlights: s.highlights || [],
@@ -5755,170 +5792,306 @@ app.get('/api/availability/slots', async (req, res) => {
 
 app.get('/api/customer/slots', (req, res) => app._router.handle({ ...req, url: '/api/availability/slots' }, res));
 
-// 5. Payment Configuration (Cash on Delivery Only) & COD Collection Confirmation
+// 5. Payment Gateway Configuration, Order Creation, Verification, Status, Webhooks & Refunds
 app.get('/api/payments/config', (req, res) => {
-  return res.json({
-    paymentMode: 'CASH_ON_DELIVERY',
-    codOnly: true,
-    onlinePaymentsEnabled: false,
-    currency: 'INR',
-    supportedMethods: ['CASH_ON_DELIVERY'],
-  });
+  const publicConfig = razorpayService.getPublicConfig();
+  return res.json(publicConfig);
 });
 
-app.post('/api/payments/create-order', authRequired, (req, res) => {
-  return res.status(410).json({
-    error: 'Online payments have been retired. Cash on Delivery (CASH_ON_DELIVERY) is the only supported payment method.',
-    code: 'ONLINE_PAYMENTS_DISABLED',
-    paymentMode: 'CASH_ON_DELIVERY',
-  });
-});
-
-app.post('/api/payments/verify', authRequired, (req, res) => {
-  return res.status(410).json({
-    error: 'Online payment verification has been retired. Use Cash on Delivery collection confirmation.',
-    code: 'ONLINE_PAYMENTS_DISABLED',
-    paymentMode: 'CASH_ON_DELIVERY',
-  });
-});
-
-app.post('/api/bookings/:id/cod/collect', authRequired, requireRoles('worker', 'admin'), async (req, res) => {
+app.post('/api/payments/create-order', authRequired, requireRoles('customer'), async (req, res) => {
   try {
-    const booking = await findBookingById(req.params.id);
-    if (!booking) {
-      return res.status(404).json({ error: 'Booking not found.', code: 'BOOKING_NOT_FOUND' });
+    const { bookingId, serviceName, serviceId, addOns, couponCode, quantity, cartItems } = req.body;
+    let authoritativeAmount = 0;
+    let targetBooking = null;
+
+    if (bookingId) {
+      targetBooking = await findBookingById(bookingId);
+      if (!targetBooking) {
+        return res.status(404).json({ error: 'Booking not found.', code: 'BOOKING_NOT_FOUND' });
+      }
+      if (String(targetBooking.customerId) !== String(req.auth.sub)) {
+        return res.status(403).json({ error: 'Unauthorized to pay for this booking.', code: 'PAYMENT_FORBIDDEN' });
+      }
+      if (['PAID', 'Settled', 'Paid Online', 'Paid', 'CAPTURED'].includes(targetBooking.paymentStatus)) {
+        return res.status(400).json({ error: 'This booking has already been paid for.', code: 'ALREADY_PAID' });
+      }
+      if (['CANCELLED', 'EXPIRED', 'DECLINED'].includes(targetBooking.status)) {
+        return res.status(400).json({ error: `Cannot pay for a ${targetBooking.status.toLowerCase()} booking.`, code: 'INVALID_BOOKING_STATUS' });
+      }
+      authoritativeAmount = targetBooking.priceNum || (await calculateAuthoritativePrice(targetBooking.service, targetBooking.addOns, targetBooking.couponCode, 1, targetBooking.cartItems)).totalAmount;
+    } else {
+      // Calculate server-side authoritative price
+      const effectiveService = serviceName || serviceId || (cartItems && cartItems[0] ? (cartItems[0].serviceName || cartItems[0].name) : 'AC Service & Repair');
+      const priceBreakdown = await calculateAuthoritativePrice(effectiveService, addOns, couponCode, quantity || 1, cartItems);
+      authoritativeAmount = priceBreakdown.totalAmount;
     }
 
-    const isAdmin = req.auth.role === 'admin';
-    const authUserIds = [req.auth.sub, req.auth.id, req.auth.customId, req.auth._id].filter(Boolean).map(String);
-    const isAssignedWorker =
-      (booking.providerId && authUserIds.includes(String(booking.providerId))) ||
-      (booking.worker && authUserIds.includes(String(booking.worker)));
-
-    if (!isAdmin && !isAssignedWorker) {
-      return res.status(403).json({ error: 'Unauthorized. Only the assigned partner or an admin can confirm cash collection.', code: 'COD_FORBIDDEN' });
+    if (!authoritativeAmount || authoritativeAmount <= 0) {
+      return res.status(400).json({ error: 'Calculated payable amount must be greater than zero.', code: 'INVALID_AMOUNT' });
     }
 
-    const allowedStates = ['WORK_FINISHED', 'CUSTOMER_CONFIRMED', 'COMPLETED', 'PAYMENT_COMPLETED', 'Completed'];
-    if (!allowedStates.includes(booking.status)) {
-      return res.status(400).json({
-        error: `Cash collection can only be confirmed after work is finished (current status: ${booking.status}).`,
-        code: 'BOOKING_NOT_COMPLETED',
+    // Check if Razorpay credentials are configured
+    if (!razorpayService.isConfigured()) {
+      return res.status(503).json({
+        error: 'Razorpay payment gateway is not configured. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in the backend environment.',
+        code: 'RAZORPAY_NOT_CONFIGURED',
       });
     }
 
-    if (['PAID', 'COD_COLLECTED', 'CAPTURED', 'SETTLED', 'Settled'].includes(booking.paymentStatus)) {
-      return res.status(409).json({
-        error: 'Cash collection has already been confirmed for this booking.',
-        code: 'COD_ALREADY_COLLECTED',
-        paymentStatus: booking.paymentStatus,
-      });
-    }
+    // Check if there is an existing pending Razorpay order for this booking within last 30 minutes
+    const existingPayment = targetBooking
+      ? await Payment.findOne({
+          bookingId: targetBooking.customId || targetBooking.id,
+          status: 'CREATED',
+          amount: authoritativeAmount,
+          createdAt: { $gte: new Date(Date.now() - 30 * 60 * 1000) },
+        }).sort({ createdAt: -1 })
+      : null;
 
-    const authoritativeAmount = Number(booking.priceNum) || (typeof booking.price === 'string' ? parseFloat(booking.price.replace(/[^0-9.]/g, '')) : 0) || 0;
-    if (authoritativeAmount <= 0) {
-      return res.status(400).json({ error: 'Invalid booking amount for COD collection.', code: 'INVALID_AMOUNT' });
-    }
+    let orderId;
+    let amountInPaise = Math.round(authoritativeAmount * 100);
+    let paymentRecord;
 
-    const collectedAt = new Date();
-    const collectedBy = String(req.auth.sub);
-
-    const lockedBooking = await Booking.findOneAndUpdate(
-      {
-        _id: booking._id,
-        paymentStatus: { $nin: ['PAID', 'COD_COLLECTED', 'CAPTURED', 'SETTLED', 'Settled'] },
-      },
-      {
-        $set: {
-          paymentMethod: 'CASH_ON_DELIVERY',
-          paymentStatus: 'PAID',
-          codCollectedAt: collectedAt,
-          codCollectedBy: collectedBy,
-          codConfirmedAmount: authoritativeAmount,
-        },
-        $push: {
-          history: {
-            from: booking.paymentStatus || 'PENDING',
-            to: 'PAID',
-            by: collectedBy,
-            role: req.auth.role,
-            action: 'COD_COLLECTED',
-            note: `Partner confirmed Cash on Delivery collection of ₹${authoritativeAmount}`,
-            at: collectedAt,
-          },
-        },
-      },
-      { new: true }
-    );
-
-    if (!lockedBooking) {
-      return res.status(409).json({
-        error: 'Cash collection was already confirmed concurrently.',
-        code: 'COD_ALREADY_COLLECTED',
-      });
-    }
-
-    const bookingKey = lockedBooking.customId || String(lockedBooking._id);
-    const workerKey = String(lockedBooking.providerId || lockedBooking.worker || collectedBy);
-
-    let paymentRecord = await Payment.findOne({ bookingId: bookingKey, method: 'CASH_ON_DELIVERY' });
-    if (!paymentRecord) {
-      paymentRecord = await Payment.create({
-        customId: `COD-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
-        bookingId: bookingKey,
-        customerId: String(lockedBooking.customerId || lockedBooking.customer || ''),
-        workerId: workerKey,
+    if (existingPayment && existingPayment.razorpayOrderId) {
+      orderId = existingPayment.razorpayOrderId;
+      paymentRecord = existingPayment;
+    } else {
+      const order = await razorpayService.createOrder({
         amount: authoritativeAmount,
-        amountSmallestUnit: Math.round(authoritativeAmount * 100),
         currency: 'INR',
-        status: 'COD_COLLECTED',
-        provider: 'Cash on Delivery',
-        method: 'CASH_ON_DELIVERY',
-        collectedBy,
-        collectedAt,
-        paidAt: collectedAt,
+        receipt: `rcpt_${targetBooking ? (targetBooking.customId || targetBooking.id) : Date.now()}`,
+        notes: {
+          customerId: req.auth.sub,
+          customerName: req.auth.name || 'Customer',
+          bookingId: targetBooking ? (targetBooking.customId || targetBooking.id) : (bookingId || ''),
+          service: serviceName || (targetBooking ? targetBooking.service : 'Home Service'),
+        },
       });
-    }
+      orderId = order.orderId;
+      amountInPaise = order.amountInPaise;
 
-    await logFinancialAudit('COD_COLLECTED', bookingKey, collectedBy, req.auth.role, authoritativeAmount, {
-      paymentId: paymentRecord.customId,
-      workerId: workerKey,
-    });
-
-    if (lockedBooking.customerId) {
-      await createAndDispatchNotification({
-        recipientId: lockedBooking.customerId,
-        eventId: `evt_cod_paid_${bookingKey}`,
-        type: 'PAYMENT_SUCCESS',
-        priority: 'NORMAL',
-        title: 'Cash Payment Confirmed',
-        body: `Cash payment of ₹${authoritativeAmount} for Booking #${bookingKey} has been confirmed.`,
-        bookingId: bookingKey,
-      }).catch(() => {});
-    }
-
-    if (typeof global.__hsiEnqueueFinanceCodEvent === 'function') {
-      await global.__hsiEnqueueFinanceCodEvent({
-        booking: lockedBooking,
-        payment: paymentRecord,
-        collectedBy,
-        collectedAt,
-      }).catch(err => console.warn('[Finance Outbox Enqueue Warning]:', err.message));
+      paymentRecord = await Payment.create({
+        customId: `PAY-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+        bookingId: targetBooking ? (targetBooking.customId || targetBooking.id) : (bookingId || `BK-TEMP-${Date.now()}`),
+        customerId: req.auth.sub,
+        workerId: targetBooking?.providerId || null,
+        amount: authoritativeAmount,
+        amountSmallestUnit: amountInPaise,
+        currency: 'INR',
+        status: 'CREATED',
+        orderId,
+        razorpayOrderId: orderId,
+        provider: 'Razorpay Gateway',
+        method: 'UPI / Cards / NetBanking',
+      });
     }
 
     return res.json({
-      success: true,
-      message: `Cash collection of ₹${authoritativeAmount} confirmed.`,
-      bookingId: bookingKey,
+      orderId,
+      paymentRecordId: paymentRecord.customId,
       amount: authoritativeAmount,
-      paymentStatus: lockedBooking.paymentStatus,
-      paymentMethod: lockedBooking.paymentMethod,
-      codCollectedAt: collectedAt,
-      payment: paymentRecord,
+      amountInPaise,
+      currency: 'INR',
+      keyId: (config.razorpayKeyId || process.env.RAZORPAY_KEY_ID || '').trim(),
+      businessName: 'HomeStepIn Technologies Pvt Ltd',
+      description: `Payment for ${serviceName || (targetBooking ? targetBooking.service : 'Home Service')}`,
     });
   } catch (err) {
-    console.error('[COD_COLLECT_ERR]:', err.message);
-    return res.status(500).json({ error: err.message || 'Failed to confirm COD collection.' });
+    console.error('[PAYMENTS] Error creating Razorpay order:', err.message);
+    return res.status(err.status || 500).json({
+      error: err.message || 'Failed to create payment order.',
+      code: err.code || 'PAYMENT_ORDER_CREATION_FAILED',
+    });
+  }
+});
+
+app.post('/api/payments/verify', authRequired, requireRoles('customer', 'admin'), async (req, res) => {
+  try {
+    const orderId = req.body.razorpayOrderId || req.body.orderId || req.body.razorpay_order_id;
+    const paymentId = req.body.razorpayPaymentId || req.body.paymentId || req.body.razorpay_payment_id;
+    const signature = req.body.razorpaySignature || req.body.signature || req.body.razorpay_signature;
+    const bookingId = req.body.bookingId;
+
+    if (!orderId) {
+      return res.status(400).json({ verified: false, error: 'Order ID is required for verification.', code: 'ORDER_ID_REQUIRED' });
+    }
+    if (!paymentId) {
+      return res.status(400).json({ verified: false, error: 'Payment ID is required for verification.', code: 'PAYMENT_ID_REQUIRED' });
+    }
+
+    if (!razorpayService.isConfigured()) {
+      return res.status(503).json({
+        verified: false,
+        error: 'Razorpay payment gateway is not configured.',
+        code: 'RAZORPAY_NOT_CONFIGURED',
+      });
+    }
+
+    // Locate the payment record
+    const paymentRecord = await Payment.findOne({
+      $or: [{ razorpayOrderId: orderId }, { orderId }],
+    });
+
+    if (paymentRecord) {
+      // Ownership check: Authenticated customer must own the payment order (admins can verify on behalf)
+      if (req.auth.role !== 'admin' && String(paymentRecord.customerId) !== String(req.auth.sub)) {
+        return res.status(403).json({ verified: false, error: 'Unauthorized. You do not own this payment order.', code: 'PAYMENT_FORBIDDEN' });
+      }
+
+      // Idempotency: If already paid with same paymentId, return success immediately
+      if (['PAID', 'CAPTURED', 'Settled'].includes(paymentRecord.status) && paymentRecord.razorpayPaymentId === paymentId) {
+        return res.json({
+          verified: true,
+          paymentId: paymentRecord.razorpayPaymentId,
+          status: 'PAID',
+          message: 'Payment has already been verified and recorded.',
+        });
+      }
+    }
+
+    // Cryptographic signature check using constant-time comparison
+    const isValidSignature = razorpayService.verifyPaymentSignature({
+      orderId,
+      paymentId,
+      signature,
+    });
+
+    if (!isValidSignature) {
+      if (paymentRecord) {
+        paymentRecord.status = 'FAILED';
+        paymentRecord.failureReason = 'Cryptographic signature mismatch';
+        paymentRecord.errorCode = 'SIGNATURE_VERIFICATION_FAILED';
+        await paymentRecord.save();
+      }
+      return res.status(400).json({
+        verified: false,
+        error: 'Invalid payment signature. Verification failed.',
+        code: 'INVALID_SIGNATURE',
+      });
+    }
+
+    // Check payment amount and status from Razorpay API
+    let rzpPaymentDetails = null;
+    try {
+      rzpPaymentDetails = await razorpayService.fetchPayment(paymentId);
+      if (rzpPaymentDetails) {
+        // Validate that order ID matches
+        if (rzpPaymentDetails.order_id && rzpPaymentDetails.order_id !== orderId) {
+          return res.status(400).json({
+            verified: false,
+            error: 'Payment order ID mismatch with Razorpay record.',
+            code: 'ORDER_MISMATCH',
+          });
+        }
+        // Validate currency matches expected INR
+        if (rzpPaymentDetails.currency && rzpPaymentDetails.currency.toUpperCase() !== 'INR') {
+          return res.status(400).json({
+            verified: false,
+            error: `Payment currency (${rzpPaymentDetails.currency}) mismatch. Expected INR.`,
+            code: 'CURRENCY_MISMATCH',
+          });
+        }
+        // Validate amount matches expected order amount
+        if (paymentRecord && paymentRecord.amount) {
+          const paidRupees = (rzpPaymentDetails.amount || 0) / 100;
+          if (paidRupees !== paymentRecord.amount) {
+            return res.status(400).json({
+              verified: false,
+              error: `Paid amount (₹${paidRupees}) does not match expected amount (₹${paymentRecord.amount}).`,
+              code: 'AMOUNT_MISMATCH',
+            });
+          }
+        }
+      }
+    } catch (rzpErr) {
+      // In testing environments with mock/local keys, allow verified signature to succeed
+      console.warn('[PAYMENTS] Note: Unable to fetch live payment from Razorpay API:', rzpErr.message);
+    }
+
+    // Atomically transition payment record to PAID
+    if (paymentRecord) {
+      paymentRecord.status = 'PAID';
+      paymentRecord.paymentId = paymentId;
+      paymentRecord.razorpayPaymentId = paymentId;
+      paymentRecord.razorpaySignature = signature || paymentRecord.razorpaySignature;
+      paymentRecord.method = rzpPaymentDetails?.method || paymentRecord.method || 'Razorpay Online';
+      paymentRecord.paidAt = new Date();
+      await paymentRecord.save();
+    }
+
+    // Update associated booking
+    const effectiveBookingId = bookingId || paymentRecord?.bookingId;
+    let targetBooking = null;
+    if (effectiveBookingId) {
+      targetBooking = await findBookingById(effectiveBookingId);
+      if (targetBooking) {
+        if (req.auth.role !== 'admin' && String(targetBooking.customerId) !== String(req.auth.sub)) {
+          return res.status(403).json({ verified: false, error: 'Unauthorized to update this booking.', code: 'BOOKING_FORBIDDEN' });
+        }
+        const prevStatus = targetBooking.paymentStatus;
+        targetBooking.paymentStatus = 'PAID';
+        targetBooking.paymentMethod = 'Pay Online';
+        if (Array.isArray(targetBooking.history)) {
+          targetBooking.history.push({
+            from: prevStatus || 'PENDING',
+            to: 'PAID',
+            by: req.auth.sub,
+            role: req.auth.role,
+            action: 'PAYMENT_VERIFIED',
+            note: `Razorpay payment ${paymentId} verified for order ${orderId}`,
+            at: new Date(),
+          });
+        }
+        await targetBooking.save();
+
+        await logFinancialAudit('PAYMENT_VERIFIED', paymentRecord?.customId || targetBooking.customId, req.auth.sub, req.auth.role, paymentRecord?.amount || targetBooking.priceNum || 0, {
+          orderId,
+          paymentId,
+          bookingId: targetBooking.customId || targetBooking.id,
+        });
+
+        if (targetBooking.providerId) {
+          await createAndDispatchNotification({
+            recipientId: targetBooking.providerId,
+            eventId: `evt_pay_${paymentId}`,
+            type: 'PAYMENT_COMPLETED',
+            priority: 'IMPORTANT',
+            title: 'Customer Paid Online',
+            body: `Booking #${targetBooking.customId || targetBooking.id} paid online (₹${paymentRecord?.amount || targetBooking.priceNum}). Do not collect cash.`,
+            bookingId: targetBooking.customId || targetBooking.id,
+          });
+        }
+
+        const customerRecipientId = targetBooking.customerId || (targetBooking.customer ? String(targetBooking.customer) : '');
+        if (customerRecipientId) {
+          await createAndDispatchNotification({
+            recipientId: customerRecipientId,
+            eventId: `evt_pay_cust_${paymentId}`,
+            type: 'PAYMENT_SUCCESS',
+            priority: 'IMPORTANT',
+            title: 'Payment Successful',
+            body: `Your payment of ₹${paymentRecord?.amount || targetBooking.priceNum} for Booking #${targetBooking.customId || targetBooking.id} was successful.`,
+            bookingId: targetBooking.customId || targetBooking.id,
+          }).catch(e => console.warn('[Payment Success Push] Warning:', e.message));
+        }
+      }
+    }
+
+    return res.json({
+      verified: true,
+      paymentId,
+      orderId,
+      bookingId: targetBooking?.customId || targetBooking?.id || effectiveBookingId,
+      status: 'PAID',
+      message: 'Payment verified and captured successfully.',
+    });
+  } catch (err) {
+    console.error('[PAYMENTS] Error verifying payment:', err.message);
+    return res.status(err.status || 500).json({
+      verified: false,
+      error: err.message || 'Payment verification failed.',
+      code: err.code || 'VERIFICATION_ERROR',
+    });
   }
 });
 
@@ -5979,12 +6152,167 @@ app.get('/api/payments/:paymentId/status', authRequired, async (req, res) => {
   }
 });
 
-// Historical webhook endpoint retired (COD-only mode)
-app.post('/api/payments/webhook', (req, res) => {
-  return res.status(410).json({
-    error: 'Online payment webhooks have been retired. HomeStepIn operates on Cash on Delivery (CASH_ON_DELIVERY) only.',
-    code: 'ONLINE_PAYMENTS_DISABLED',
-  });
+// Razorpay Secure Webhook Endpoint
+app.post('/api/payments/webhook', async (req, res) => {
+  try {
+    const signature = req.headers['x-razorpay-signature'];
+    if (!signature) {
+      return res.status(400).json({ error: 'Missing x-razorpay-signature header' });
+    }
+
+    const isValid = razorpayService.verifyWebhookSignature({
+      rawBody: req.rawBody,
+      signature,
+    });
+
+    if (!isValid) {
+      console.warn('[WEBHOOK] Rejected webhook request: Invalid signature');
+      return res.status(400).json({ error: 'Invalid webhook signature.' });
+    }
+
+    const event = req.body.event;
+    const eventId = req.headers['x-razorpay-event-id'] || req.body.event_id || `evt_${event}_${req.body.payload?.payment?.entity?.id || Date.now()}`;
+
+    // Idempotency: Atomically reserve event processing key upfront to prevent concurrent delivery race conditions
+    try {
+      await IdempotencyKey.create({
+        customerId: 'system_webhook',
+        idempotencyKey: eventId,
+        requestHash: crypto.createHash('sha256').update(String(req.rawBody || eventId)).digest('hex'),
+        status: 'IN_FLIGHT',
+        response: { status: 'in_flight' },
+        statusCode: 200,
+      });
+    } catch (dupErr) {
+      if (dupErr.code === 11000 || (dupErr.message && dupErr.message.includes('E11000'))) {
+        return res.json({ status: 'ok', message: 'Event already processed' });
+      }
+      throw dupErr;
+    }
+
+    // Process event
+    if (event === 'payment.captured' || event === 'order.paid') {
+      const paymentEntity = req.body.payload?.payment?.entity;
+      if (paymentEntity) {
+        const orderId = paymentEntity.order_id;
+        const paymentId = paymentEntity.id;
+        const paymentRecord = await Payment.findOne({
+          $or: [{ razorpayOrderId: orderId }, { orderId }],
+        });
+
+        if (paymentRecord) {
+          paymentRecord.status = 'PAID';
+          paymentRecord.paymentId = paymentId;
+          paymentRecord.razorpayPaymentId = paymentId;
+          paymentRecord.method = paymentEntity.method || paymentRecord.method;
+          paymentRecord.paidAt = new Date(paymentEntity.created_at ? paymentEntity.created_at * 1000 : Date.now());
+          if (!paymentRecord.webhookEventsProcessed.includes(eventId)) {
+            paymentRecord.webhookEventsProcessed.push(eventId);
+          }
+          await paymentRecord.save();
+
+          const booking = await findBookingById(paymentRecord.bookingId);
+          if (booking && booking.paymentStatus !== 'PAID') {
+            booking.paymentStatus = 'PAID';
+            booking.paymentMethod = 'Pay Online';
+            if (Array.isArray(booking.history)) {
+              booking.history.push({
+                from: 'PENDING',
+                to: 'PAID',
+                by: 'webhook',
+                role: 'system',
+                action: 'PAYMENT_WEBHOOK_CAPTURED',
+                note: `Payment ${paymentId} captured via Razorpay Webhook`,
+                at: new Date(),
+              });
+            }
+            await booking.save();
+          }
+        }
+      }
+    } else if (event === 'payment.authorized') {
+      const paymentEntity = req.body.payload?.payment?.entity;
+      if (paymentEntity) {
+        const orderId = paymentEntity.order_id;
+        const paymentRecord = await Payment.findOne({
+          $or: [{ razorpayOrderId: orderId }, { orderId }],
+        });
+        if (paymentRecord && paymentRecord.status !== 'PAID') {
+          paymentRecord.status = 'AUTHORIZED';
+          paymentRecord.paymentId = paymentEntity.id;
+          paymentRecord.razorpayPaymentId = paymentEntity.id;
+          await paymentRecord.save();
+        }
+      }
+    } else if (event === 'payment.failed') {
+      const paymentEntity = req.body.payload?.payment?.entity;
+      if (paymentEntity) {
+        const orderId = paymentEntity.order_id;
+        const paymentRecord = await Payment.findOne({
+          $or: [{ razorpayOrderId: orderId }, { orderId }],
+        });
+        if (paymentRecord && paymentRecord.status !== 'PAID') {
+          paymentRecord.status = 'FAILED';
+          paymentRecord.errorCode = paymentEntity.error_code || 'PAYMENT_FAILED';
+          paymentRecord.failureReason = paymentEntity.error_description || 'Payment failed';
+          await paymentRecord.save();
+
+          const booking = await findBookingById(paymentRecord.bookingId);
+          if (booking && booking.paymentStatus === 'PENDING') {
+            booking.paymentStatus = 'FAILED';
+            await booking.save();
+          }
+
+          if (booking && (booking.customerId || booking.customer)) {
+            await createAndDispatchNotification({
+              recipientId: booking.customerId || booking.customer,
+              eventId: `evt_pay_fail_${paymentEntity.id || orderId}`,
+              type: 'PAYMENT_FAILED',
+              priority: 'IMPORTANT',
+              title: 'Payment Failed',
+              body: `Payment for Booking #${booking.customId || booking.id} failed. Please retry your payment.`,
+              bookingId: booking.customId || booking.id,
+            }).catch(e => console.warn('[Payment Failed Push] Warning:', e.message));
+          }
+        }
+      }
+    } else if (event === 'refund.processed' || event === 'refund.created') {
+      const refundEntity = req.body.payload?.refund?.entity;
+      if (refundEntity) {
+        const paymentId = refundEntity.payment_id;
+        const paymentRecord = await Payment.findOne({
+          $or: [{ razorpayPaymentId: paymentId }, { paymentId }],
+        });
+        if (paymentRecord) {
+          paymentRecord.status = 'REFUNDED';
+          paymentRecord.refundId = refundEntity.id;
+          paymentRecord.refundAmount = (refundEntity.amount || 0) / 100;
+          paymentRecord.refundStatus = refundEntity.status === 'processed' ? 'REFUNDED' : 'PROCESSING';
+          paymentRecord.refundedAt = new Date();
+          await paymentRecord.save();
+
+          const booking = await findBookingById(paymentRecord.bookingId);
+          if (booking) {
+            booking.paymentStatus = 'REFUNDED';
+            booking.refundStatus = refundEntity.status === 'processed' ? 'REFUNDED' : 'PROCESSING';
+            booking.refundAmount = paymentRecord.refundAmount;
+            await booking.save();
+          }
+        }
+      }
+    }
+
+    // Finalize idempotency key status
+    await IdempotencyKey.updateOne(
+      { customerId: 'system_webhook', idempotencyKey: eventId },
+      { $set: { status: 'COMPLETED', response: { status: 'ok' }, statusCode: 200 } }
+    );
+
+    return res.json({ status: 'ok' });
+  } catch (err) {
+    console.error('[WEBHOOK] Error processing Razorpay webhook:', err.message);
+    return res.status(500).json({ error: 'Internal webhook error' });
+  }
 });
 
 // Customer/Admin Refund Processing Endpoint
@@ -6070,15 +6398,53 @@ app.post('/api/payments/refund', authRequired, async (req, res) => {
       });
     }
 
+    let rzpRefundResult = null;
+    if (razorpayService.isConfigured() && (lockedPayment.razorpayPaymentId || (lockedPayment.paymentId && lockedPayment.paymentId.startsWith('pay_')))) {
+      try {
+        rzpRefundResult = await razorpayService.refundPayment({
+          paymentId: lockedPayment.razorpayPaymentId || lockedPayment.paymentId,
+          amount: refundAmount,
+          notes: {
+            reason: reason || 'Customer dispute resolution',
+            requestedBy: req.auth.sub,
+            bookingId: lockedPayment.bookingId,
+          },
+        });
+      } catch (rzpErr) {
+        console.error('[REFUND] Razorpay refund error:', rzpErr.message);
+        // Rollback lock to previous status and record manual review requirement
+        lockedPayment.status = (lockedPayment.refundAmount || 0) > 0 ? 'PARTIALLY_REFUNDED' : 'PAID';
+        lockedPayment.refundStatus = 'MANUAL_REVIEW_REQUIRED';
+        lockedPayment.failureReason = `Provider refund error: ${rzpErr.message}`;
+        await lockedPayment.save();
+
+        await logFinancialAudit('REFUND_FAILED_MANUAL_REVIEW', lockedPayment.customId, req.auth.sub, req.auth.role, refundAmount, {
+          reason,
+          error: rzpErr.message,
+          manualReview: true,
+        });
+
+        return res.status(502).json({
+          error: `Automated provider refund failed (${rzpErr.message}). Operation logged for manual review.`,
+          code: 'REFUND_MANUAL_REVIEW_REQUIRED',
+        });
+      }
+    }
+
     const totalRefunded = (lockedPayment.refundAmount || 0) + refundAmount;
     const isFullyRefunded = totalRefunded >= lockedPayment.amount;
     const finalPaymentStatus = isFullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
-    const finalRefundStatus = isFullyRefunded ? 'REFUNDED' : 'PARTIAL';
+    const finalRefundStatus = rzpRefundResult
+      ? (rzpRefundResult.status === 'processed' ? (isFullyRefunded ? 'REFUNDED' : 'PARTIAL') : 'PROCESSING')
+      : (isFullyRefunded ? 'REFUNDED' : 'PARTIAL');
 
     lockedPayment.status = finalPaymentStatus;
     lockedPayment.refundAmount = totalRefunded;
     lockedPayment.refundReason = reason || 'Customer dispute / policy refund';
     lockedPayment.refundedAt = new Date();
+    if (rzpRefundResult) {
+      lockedPayment.refundId = rzpRefundResult.refundId;
+    }
     lockedPayment.refundStatus = finalRefundStatus;
     await lockedPayment.save();
 
@@ -6474,8 +6840,8 @@ async function handleCreateBooking(req, res) {
     cartItems: Array.isArray(cartItems) ? cartItems : [],
     status: BOOKING_STATES.CONFIRMED,
     startOtp: generatedOtp,
-    paymentStatus: 'PENDING',
-    paymentMethod: 'CASH_ON_DELIVERY',
+    paymentStatus,
+    paymentMethod: paymentMethod || 'Pay Online',
     serviceAreaCode: coverageCheck.serviceAreaCode || 'TRICHY_CENTRAL',
     isServiceAreaVerified: true,
   });
@@ -6681,28 +7047,20 @@ async function handleCreateBooking(req, res) {
       const title = 'New Service Request Available! ⚡';
       const body = `New ${newBooking.service} job in ${newBooking.area || newBooking.city || 'Trichy'} (${formattedDistance}). Payout: ${payoutFormatted}`;
 
-      (async () => {
-        const directPayload = {
-          title,
-          body,
-          data: {
-            type: 'NEW_JOB_OFFER',
-            bookingId: String(newBooking.customId),
-            service: newBooking.service,
-            category: newBooking.category,
-            payout: payoutFormatted,
-            distance: formattedDistance,
-            deepLink: `homestepin://bookings/${newBooking.customId}`,
-            eventId: `evt_offer_${newBooking.customId}_${workerIdStr}`,
-          },
-          sound: 'homestepin_notification.wav',
-        };
-        const fcmRes = await fcmService.sendToUser(workerIdStr, directPayload, 'partner').catch(() => null);
-        if (fcmRes && fcmRes.success && fcmRes.recipients > 0) {
-          return fcmRes;
-        }
-        return oneSignalService.sendNotificationToUser(workerIdStr, directPayload, 'partner');
-      })().then(async (dispatchRes) => {
+      oneSignalService.sendNotificationToUser(workerIdStr, {
+        title,
+        body,
+        data: {
+          type: 'NEW_JOB_OFFER',
+          bookingId: String(newBooking.customId),
+          service: newBooking.service,
+          category: newBooking.category,
+          payout: payoutFormatted,
+          distance: formattedDistance,
+          deepLink: `homestepin://bookings/${newBooking.customId}`,
+        },
+        sound: 'homestepin_notification.wav',
+      }, 'partner').then(async (dispatchRes) => {
         console.log(`[BOOKING_PARTNER_PUSH] bookingId=${newBooking.customId} workerId=${workerIdStr} success=${dispatchRes?.success} recipients=${dispatchRes?.recipients} providerId=${dispatchRes?.id || 'none'}`);
         if (dispatchRes && dispatchRes.success && dispatchRes.recipients > 0) {
           await NotificationOutbox.updateOne(
@@ -6799,7 +7157,7 @@ async function handleCreateBooking(req, res) {
         return wDoc.customId || (wDoc._id ? wDoc._id.toString() : null) || wDoc.id;
       })
       .filter(Boolean);
-    if (workerTargetIds.length > 0 && !fcmService.isConfigured()) {
+    if (workerTargetIds.length > 0) {
       oneSignalService
         .notifyJobOfferToWorkers(workerTargetIds, newBooking)
         .catch(err => console.warn('[OneSignal Job Dispatch Warning]:', err.message));
@@ -6959,18 +7317,18 @@ const STATE_TRANSITION_RULES = {
   },
   SUBMIT_QUOTE: {
     roles: ['worker', 'admin'],
-    from: [BOOKING_STATES.WORK_STARTED, BOOKING_STATES.ENTERED_HOME],
-    to: BOOKING_STATES.WORK_STARTED,
+    from: [BOOKING_STATES.ARRIVED, BOOKING_STATES.ENTERED_HOME, BOOKING_STATES.WORK_STARTED],
+    to: null,
   },
   APPROVE_QUOTE: {
     roles: ['customer', 'admin'],
-    from: [BOOKING_STATES.WORK_STARTED],
-    to: BOOKING_STATES.WORK_STARTED,
+    from: [BOOKING_STATES.ARRIVED, BOOKING_STATES.ENTERED_HOME, BOOKING_STATES.WORK_STARTED],
+    to: null,
   },
   REJECT_QUOTE: {
     roles: ['customer', 'admin'],
-    from: [BOOKING_STATES.WORK_STARTED],
-    to: BOOKING_STATES.WORK_STARTED,
+    from: [BOOKING_STATES.ARRIVED, BOOKING_STATES.ENTERED_HOME, BOOKING_STATES.WORK_STARTED],
+    to: null,
   },
   FINISH_WORK: {
     roles: ['worker', 'admin'],
@@ -7222,26 +7580,171 @@ async function transitionBooking(bookingId, action, actor, payload = {}) {
       bookingId: booking.customId || booking.id,
     });
   } else if (action === 'SUBMIT_QUOTE') {
+    const rawItems = Array.isArray(payload.items) ? payload.items : null;
+    const labourCharge = Math.max(0, Math.round(Number(payload.labourCharge || 0) || 0));
+    let sanitizedItems = [];
+
+    if (rawItems && rawItems.length > 0) {
+      sanitizedItems = rawItems
+        .filter(it => it && String(it.name || '').trim())
+        .map(it => {
+          const qty = Math.max(1, Math.round(Number(it.quantity || 1)));
+          const unitPrice = Math.max(0, Math.round(Number(it.unitPrice || 0)));
+          return {
+            name: String(it.name).trim(),
+            description: String(it.description || '').trim(),
+            category: String(it.category || 'Extra Work').trim(),
+            quantity: qty,
+            unitPrice,
+            total: qty * unitPrice,
+          };
+        });
+    } else if (payload.description || payload.amount !== undefined) {
+      const legacyAmt = Math.max(0, Math.round(Number(String(payload.amount || '0').replace(/[^0-9.]/g, '')) || 0));
+      sanitizedItems = [
+        {
+          name: String(payload.description || 'Additional parts / repair').trim(),
+          description: String(payload.description || '').trim(),
+          category: 'Extra Work',
+          quantity: 1,
+          unitPrice: legacyAmt,
+          total: legacyAmt,
+        },
+      ];
+    }
+
+    if (sanitizedItems.length === 0 && labourCharge <= 0) {
+      throw { status: 400, message: 'At least one extra work item or labour charge is required.' };
+    }
+
+    const itemsTotal = sanitizedItems.reduce((sum, it) => sum + it.total, 0);
+    const totalAmount = itemsTotal + labourCharge;
+    if (totalAmount <= 0) {
+      throw { status: 400, message: 'Extra quotation total must be greater than ₹0.' };
+    }
+
+    if (!Array.isArray(booking.extraQuotes)) booking.extraQuotes = [];
+    const quoteId = `QT-${Date.now().toString().slice(-6)}-${booking.extraQuotes.length + 1}`;
+    const nextStatus = payload.isDraft ? 'DRAFT' : 'SUBMITTED';
+
+    const newQuote = {
+      quoteId,
+      version: booking.extraQuotes.length + 1,
+      items: sanitizedItems,
+      labourCharge,
+      itemsTotal,
+      totalAmount,
+      reason: String(payload.reason || payload.description || 'On-site inspection extra work').trim(),
+      attachments: Array.isArray(payload.attachments) ? payload.attachments.filter(Boolean).slice(0, 5) : [],
+      status: nextStatus,
+      submittedBy: actor.sub,
+      submittedByName: actor.name || booking.providerName || 'Partner',
+      submittedAt: new Date(),
+    };
+
+    booking.extraQuotes.push(newQuote);
     booking.quote = {
-      description: payload.description || 'Additional parts / repair',
-      amount: payload.amount || '₹350',
-      status: 'Pending',
+      quoteId,
+      description: sanitizedItems.map(i => `${i.name} (x${i.quantity})`).join(', ') || newQuote.reason,
+      items: sanitizedItems,
+      labourCharge,
+      totalAmount,
+      amount: `₹${totalAmount}`,
+      reason: newQuote.reason,
+      status: nextStatus === 'DRAFT' ? 'DRAFT' : 'Pending',
       createdAt: new Date().toISOString(),
     };
+    booking.markModified('extraQuotes');
     booking.markModified('quote');
-    await createAndDispatchNotification({
-      recipientId: booking.customerId,
-      eventId: `evt_quote_${booking.customId || booking.id}`,
-      type: 'QUOTE_SUBMITTED',
-      priority: 'IMPORTANT',
-      title: 'Additional Quote Submitted',
-      body: `${booking.providerName} submitted a quote of ${booking.quote.amount} for: ${booking.quote.description}.`,
-      bookingId: booking.customId || booking.id,
-    });
+
+    if (nextStatus === 'SUBMITTED') {
+      await createAndDispatchNotification({
+        recipientId: booking.customerId,
+        eventId: `evt_quote_${booking.customId || booking.id}_${quoteId}`,
+        type: 'QUOTE_SUBMITTED',
+        priority: 'IMPORTANT',
+        title: 'Extra Work Quotation Received',
+        body: `${booking.providerName || 'Your partner'} submitted an extra work quote of ₹${totalAmount}. Review and approve or decline.`,
+        bookingId: booking.customId || booking.id,
+        data: { quoteId, totalAmount: String(totalAmount) },
+      });
+    }
   } else if (action === 'APPROVE_QUOTE') {
-    if (booking.quote) {
+    if (!Array.isArray(booking.extraQuotes)) booking.extraQuotes = [];
+    const targetQuoteId = payload?.quoteId ? String(payload.quoteId) : null;
+
+    let targetQuote = targetQuoteId
+      ? booking.extraQuotes.find(q => q.quoteId === targetQuoteId)
+      : [...booking.extraQuotes].reverse().find(q => q.status === 'SUBMITTED');
+
+    if (targetQuote) {
+      if (targetQuote.status === 'CUSTOMER_APPROVED') {
+        throw { status: 409, message: 'This extra work quotation has already been approved.' };
+      }
+      if (targetQuote.status !== 'SUBMITTED') {
+        throw { status: 400, message: `Cannot approve quotation in status '${targetQuote.status}'.` };
+      }
+
+      const quoteAmount = Math.max(0, Math.round(Number(targetQuote.totalAmount || 0)));
+      if (typeof booking.originalPriceNum !== 'number') {
+        booking.originalPriceNum = Number(booking.priceNum || 0);
+      }
+
+      targetQuote.status = 'CUSTOMER_APPROVED';
+      targetQuote.approvedAt = new Date();
+      targetQuote.approvedBy = actor.sub;
+
+      booking.approvedExtraAmount = Number(booking.approvedExtraAmount || 0) + quoteAmount;
+      booking.priceNum = Number(booking.priceNum || 0) + quoteAmount;
+      booking.price = `₹${booking.priceNum}`;
+      if (booking.priceBreakdown && typeof booking.priceBreakdown === 'object') {
+        booking.priceBreakdown.approvedExtraAmount = booking.approvedExtraAmount;
+        booking.priceBreakdown.totalAmount = booking.priceNum;
+        booking.markModified('priceBreakdown');
+      }
+
+      booking.quote = {
+        ...(booking.quote || {}),
+        quoteId: targetQuote.quoteId,
+        status: 'Approved',
+        totalAmount: quoteAmount,
+        amount: `₹${quoteAmount}`,
+        approvedAt: targetQuote.approvedAt.toISOString(),
+      };
+      booking.markModified('extraQuotes');
+      booking.markModified('quote');
+
+      await logFinancialAudit(
+        'QUOTE_APPROVED',
+        booking.customId || booking.id,
+        actor.sub,
+        actor.role || 'customer',
+        quoteAmount,
+        { quoteId: targetQuote.quoteId, newTotal: booking.priceNum }
+      );
+
+      if (booking.providerId) {
+        await createAndDispatchNotification({
+          recipientId: booking.providerId,
+          eventId: `evt_quote_approved_${booking.customId || booking.id}_${targetQuote.quoteId}`,
+          type: 'QUOTE_APPROVED',
+          priority: 'IMPORTANT',
+          title: 'Extra Work Quote Approved',
+          body: `Customer approved extra work of ₹${quoteAmount}. Updated booking total: ₹${booking.priceNum}.`,
+          bookingId: booking.customId || booking.id,
+          data: { quoteId: targetQuote.quoteId, approvedAmount: String(quoteAmount) },
+        });
+      }
+    } else if (booking.quote) {
+      if (booking.quote.status === 'Approved' || booking.quote.status === 'CUSTOMER_APPROVED') {
+        throw { status: 409, message: 'This quotation has already been approved.' };
+      }
       booking.quote.status = 'Approved';
       const quoteAmount = parseInt(String(booking.quote.amount).replace(/[^0-9]/g, '') || '0', 10);
+      if (typeof booking.originalPriceNum !== 'number') {
+        booking.originalPriceNum = Number(booking.priceNum || 0);
+      }
+      booking.approvedExtraAmount = Number(booking.approvedExtraAmount || 0) + quoteAmount;
       booking.priceNum = (booking.priceNum || 0) + quoteAmount;
       booking.price = `₹${booking.priceNum}`;
       booking.markModified('quote');
@@ -7257,9 +7760,48 @@ async function transitionBooking(bookingId, action, actor, payload = {}) {
           bookingId: booking.customId || booking.id,
         });
       }
+    } else {
+      throw { status: 404, message: 'No pending quotation found for this booking.' };
     }
   } else if (action === 'REJECT_QUOTE') {
-    if (booking.quote) {
+    if (!Array.isArray(booking.extraQuotes)) booking.extraQuotes = [];
+    const targetQuoteId = payload?.quoteId ? String(payload.quoteId) : null;
+    const rejectReason = String(payload?.reason || 'Customer declined extra work').trim();
+
+    let targetQuote = targetQuoteId
+      ? booking.extraQuotes.find(q => q.quoteId === targetQuoteId)
+      : [...booking.extraQuotes].reverse().find(q => q.status === 'SUBMITTED');
+
+    if (targetQuote) {
+      if (targetQuote.status === 'CUSTOMER_APPROVED') {
+        throw { status: 409, message: 'Cannot reject an already approved quotation.' };
+      }
+      targetQuote.status = 'CUSTOMER_REJECTED';
+      targetQuote.rejectedAt = new Date();
+      targetQuote.rejectedBy = actor.sub;
+      targetQuote.rejectionReason = rejectReason;
+
+      booking.quote = {
+        ...(booking.quote || {}),
+        quoteId: targetQuote.quoteId,
+        status: 'Rejected',
+      };
+      booking.markModified('extraQuotes');
+      booking.markModified('quote');
+
+      if (booking.providerId) {
+        await createAndDispatchNotification({
+          recipientId: booking.providerId,
+          eventId: `evt_quote_rejected_${booking.customId || booking.id}_${targetQuote.quoteId}`,
+          type: 'QUOTE_REJECTED',
+          priority: 'NORMAL',
+          title: 'Extra Work Quote Declined',
+          body: `Customer declined extra work quote of ₹${targetQuote.totalAmount}. Continue with original booking scope.`,
+          bookingId: booking.customId || booking.id,
+          data: { quoteId: targetQuote.quoteId },
+        });
+      }
+    } else if (booking.quote) {
       booking.quote.status = 'Rejected';
       booking.markModified('quote');
 
@@ -7274,33 +7816,51 @@ async function transitionBooking(bookingId, action, actor, payload = {}) {
           bookingId: booking.customId || booking.id,
         });
       }
+    } else {
+      throw { status: 404, message: 'No pending quotation found for this booking.' };
     }
   } else if (action === 'FINISH_WORK') {
     booking.status = targetStatus;
     booking.finishedAt = new Date();
-    // Do NOT mark paymentStatus as PAID or credit earnings before COD collection confirmation
-    if (!['PAID', 'COD_COLLECTED', 'CAPTURED', 'SETTLED', 'Settled'].includes(booking.paymentStatus)) {
-      booking.paymentStatus = 'PENDING';
+
+    // COD: Do NOT mark as paid merely because work is completed
+    const isCodBooking =
+      !booking.paymentMethod ||
+      /cash|cod/i.test(String(booking.paymentMethod)) ||
+      /cash|cod/i.test(String(booking.paymentStatus || ''));
+    if (isCodBooking && !booking.codCollectedAt && !['COD_COLLECTED', 'COLLECTED', 'PAID', 'Settled', 'SETTLED'].includes(booking.paymentStatus)) {
+      booking.paymentStatus = 'COD_DUE';
     }
+
+    const payoutAmount = Math.round((booking.priceNum || 500) * 0.8);
+    await User.updateOne(
+      { _id: booking.worker || booking.providerId },
+      { $inc: { todayEarnings: payoutAmount, walletBalance: payoutAmount } }
+    );
     try {
       await createOrUpdatePassportAndGuarantee(booking);
     } catch (e) {}
 
-    await addSystemMessage(booking.customId || booking.id, `Service marked as finished. Please pay ₹${booking.priceNum || 0} in cash to your partner.`);
+    await addSystemMessage(booking.customId || booking.id, `Service marked as finished. Please review & rate your professional.`);
     await createAndDispatchNotification({
       recipientId: booking.customerId,
       eventId: `evt_finish_${booking.customId || booking.id}`,
       type: 'WORK_COMPLETED',
       priority: 'IMPORTANT',
       title: 'Service Completed',
-      body: `Work completed by ${booking.providerName}. Please pay ₹${booking.priceNum || 0} in cash to confirm completion.`,
+      body: `Work completed by ${booking.providerName}. Please inspect and confirm completion.`,
       bookingId: booking.customId || booking.id,
     });
   } else if (action === 'CONFIRM_COMPLETION') {
     booking.status = targetStatus;
-    // Preserve PAID only if COD collection was already confirmed
-    if (!['PAID', 'COD_COLLECTED', 'CAPTURED', 'SETTLED', 'Settled'].includes(booking.paymentStatus)) {
-      booking.paymentStatus = 'PENDING';
+    const isCodBooking =
+      !booking.paymentMethod ||
+      /cash|cod/i.test(String(booking.paymentMethod)) ||
+      /cash|cod/i.test(String(booking.paymentStatus || ''));
+    if (!isCodBooking || booking.codCollectedAt || ['COD_COLLECTED', 'COLLECTED', 'PAID'].includes(booking.paymentStatus)) {
+      booking.paymentStatus = booking.codCollectedAt ? 'COD_COLLECTED' : 'Settled';
+    } else {
+      booking.paymentStatus = 'COD_DUE';
     }
     try {
       await createOrUpdatePassportAndGuarantee(booking);
@@ -7313,7 +7873,7 @@ async function transitionBooking(bookingId, action, actor, payload = {}) {
         type: 'COMPLETION_CONFIRMED',
         priority: 'IMPORTANT',
         title: 'Completion Confirmed',
-        body: `Customer confirmed completion for #${booking.customId || booking.id}. Please confirm cash collection if not already recorded.`,
+        body: `Customer confirmed completion for #${booking.customId || booking.id}. Payment credited.`,
         bookingId: booking.customId || booking.id,
       });
     }
@@ -7641,7 +8201,9 @@ app.patch(['/api/bookings/:id/address', '/api/customer/bookings/:id/address'], a
 // 6. Customer Approve In-Flight Additional Quote
 app.post('/api/bookings/:id/approve-quote', authRequired, requireRoles('customer'), async (req, res) => {
   try {
-    const booking = await transitionBooking(req.params.id, 'APPROVE_QUOTE', req.auth);
+    const booking = await transitionBooking(req.params.id, 'APPROVE_QUOTE', req.auth, {
+      quoteId: req.body?.quoteId,
+    });
     return res.json({ success: true, booking: formatBooking(booking) });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Failed to approve quote.' });
@@ -7651,11 +8213,130 @@ app.post('/api/bookings/:id/approve-quote', authRequired, requireRoles('customer
 // 7. Customer Reject In-Flight Additional Quote
 app.post('/api/bookings/:id/reject-quote', authRequired, requireRoles('customer'), async (req, res) => {
   try {
-    const booking = await transitionBooking(req.params.id, 'REJECT_QUOTE', req.auth);
+    const booking = await transitionBooking(req.params.id, 'REJECT_QUOTE', req.auth, {
+      quoteId: req.body?.quoteId,
+      reason: req.body?.reason,
+    });
     return res.json({ success: true, booking: formatBooking(booking) });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Failed to reject quote.' });
   }
+});
+
+// ── Authoritative Real-Time Service Rating Aggregator ─────────────────
+async function recalculateServiceRating(serviceIdentifier) {
+  if (!serviceIdentifier) return null;
+  try {
+    const service = await Service.findOne({
+      $or: [
+        { customId: serviceIdentifier },
+        { name: new RegExp(`^${String(serviceIdentifier).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
+        { slug: serviceIdentifier },
+        { _id: /^[0-9a-fA-F]{24}$/.test(serviceIdentifier) ? serviceIdentifier : null },
+      ].filter(Boolean),
+    });
+
+    if (!service) return null;
+
+    // Eligible bookings: Completed/Settled, valid 1-5 rating, not rejected or spam
+    const eligibleBookings = await Booking.find({
+      $or: [
+        { service: service.name },
+        { service: service.customId },
+        { 'cartItems.serviceId': service.customId },
+        { 'cartItems.serviceName': service.name },
+      ],
+      rating: { $gte: 1, $lte: 5 },
+      status: { $in: ['Completed', 'COMPLETED', 'Finished', 'Settled', 'PAYMENT_SETTLED'] },
+      moderationStatus: { $nin: ['Rejected', 'rejected', 'Spam', 'spam'] },
+    }).select('customId id rating moderationStatus').lean();
+
+    const eligibleReviews = await Review.find({
+      $or: [
+        { service: service.name },
+        { service: service.customId },
+        { serviceId: service.customId },
+      ],
+      rating: { $gte: 1, $lte: 5 },
+      isDeleted: { $ne: true },
+      moderationStatus: { $nin: ['Rejected', 'rejected', 'Spam', 'spam'] },
+    }).select('booking rating').lean();
+
+    // Deduplicate by booking key (one review per booking)
+    const ratingsMap = new Map();
+    for (const b of eligibleBookings) {
+      const key = b.customId || b.id || b._id?.toString();
+      if (key && typeof b.rating === 'number') {
+        ratingsMap.set(key, b.rating);
+      }
+    }
+    for (const r of eligibleReviews) {
+      if (r.booking && typeof r.rating === 'number' && !ratingsMap.has(r.booking)) {
+        ratingsMap.set(r.booking, r.rating);
+      }
+    }
+
+    const ratingsList = Array.from(ratingsMap.values());
+    const reviewCount = ratingsList.length;
+    let ratingAvg = null;
+
+    if (reviewCount > 0) {
+      const sum = ratingsList.reduce((acc, cur) => acc + cur, 0);
+      ratingAvg = Number((sum / reviewCount).toFixed(1));
+    }
+
+    service.ratingAvg = ratingAvg;
+    service.ratingCount = reviewCount;
+    await service.save();
+
+    invalidateCatalogCache();
+
+    return {
+      serviceId: service.customId || service._id.toString(),
+      name: service.name,
+      averageRating: ratingAvg,
+      reviewCount,
+    };
+  } catch (err) {
+    console.error(`[recalculateServiceRating] Error for ${serviceIdentifier}:`, err);
+    return null;
+  }
+}
+
+async function recalculateAllServiceRatings() {
+  try {
+    const allServices = await Service.find();
+    const results = [];
+    for (const s of allServices) {
+      const res = await recalculateServiceRating(s.customId || s._id.toString());
+      if (res) results.push(res);
+    }
+    return results;
+  } catch (err) {
+    console.error('[recalculateAllServiceRatings] Error:', err);
+    return [];
+  }
+}
+
+// Public Service Rating API
+app.get('/api/services/:id/ratings', async (req, res) => {
+  const service = await Service.findOne({
+    $or: [
+      { customId: req.params.id },
+      { name: new RegExp(`^${String(req.params.id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
+      { slug: req.params.id },
+      { _id: /^[0-9a-fA-F]{24}$/.test(req.params.id) ? req.params.id : null },
+    ].filter(Boolean),
+  }).select('customId name ratingAvg ratingCount').lean();
+
+  if (!service) return res.status(404).json({ error: 'Service not found.' });
+
+  return res.json({
+    serviceId: service.customId || service._id.toString(),
+    serviceName: service.name,
+    averageRating: typeof service.ratingAvg === 'number' ? service.ratingAvg : null,
+    reviewCount: typeof service.ratingCount === 'number' ? service.ratingCount : 0,
+  });
 });
 
 // 8. Customer Rate & Review Service (Production-grade validation, duplicate prevention & worker aggregation)
@@ -7671,7 +8352,7 @@ app.post(
   requireRoles('customer', 'admin'),
   async (req, res) => {
     try {
-      const { rating, review, reviewText, comment } = req.body;
+      const { rating, review, reviewText, comment, serviceQuality, professionalBehaviour, workQuality } = req.body;
       const booking = await findBookingById(req.params.id);
 
       // 1. Booking Existence Validation
@@ -7682,8 +8363,14 @@ app.post(
         });
       }
 
-      // 2. Ownership Validation
-      if (booking.customerId !== req.auth.sub && req.auth.role !== 'admin') {
+      // 2. Ownership Validation (match both _id and customId)
+      const { ids: callerIds } = await getCallerUserIds(req);
+      const ownerIds = [
+        booking.customerId ? String(booking.customerId) : null,
+        booking.customer ? String(booking.customer) : null,
+      ].filter(Boolean);
+      const isBookingOwner = ownerIds.some(oid => callerIds.includes(oid));
+      if (!isBookingOwner && req.auth.role !== 'admin') {
         return res.status(403).json({
           error: 'You cannot rate this booking.',
           code: 'FORBIDDEN',
@@ -7730,14 +8417,30 @@ app.post(
       }
 
       const reviewString = String(review || reviewText || comment || '').trim().slice(0, 1000);
+      const parseSubScore = v => {
+        const n = parseInt(v, 10);
+        return !isNaN(n) && n >= 1 && n <= 5 ? n : parsedRating;
+      };
+      const svcQuality = parseSubScore(serviceQuality);
+      const profBehaviour = parseSubScore(professionalBehaviour);
+      const wrkQuality = parseSubScore(workQuality);
 
       // 7. Save Rating to Booking
       booking.rating = parsedRating;
       booking.review = reviewString;
       await booking.save();
 
+      // Lookup canonical serviceId if available
+      const matchedSvc = booking.service
+        ? await Service.findOne({
+            $or: [{ customId: booking.service }, { name: booking.service }],
+          })
+            .select('customId')
+            .lean()
+        : null;
+
       // 8. Create / Upsert Review Record
-      await Review.findOneAndUpdate(
+      const savedReview = await Review.findOneAndUpdate(
         { booking: booking.customId || booking.id },
         {
           $set: {
@@ -7745,8 +8448,14 @@ app.post(
             customer: booking.customerId,
             worker: booking.providerId,
             service: booking.service,
+            serviceId: matchedSvc?.customId || null,
             rating: parsedRating,
+            serviceQuality: svcQuality,
+            professionalBehaviour: profBehaviour,
+            workQuality: wrkQuality,
             comment: reviewString,
+            moderationStatus: 'Approved',
+            isDeleted: false,
           },
         },
         { upsert: true, returnDocument: 'after' }
@@ -7762,15 +8471,25 @@ app.post(
               { worker: worker._id.toString() },
               { worker: booking.providerId },
             ],
+            isDeleted: { $ne: true },
+            moderationStatus: { $nin: ['Rejected', 'rejected', 'Spam', 'spam'] },
           });
 
           const totalCount = allReviews.length;
-          const totalSum = allReviews.reduce((sum, r) => sum + (r.rating || 5), 0);
-          const avgRating = totalCount > 0 ? Number((totalSum / totalCount).toFixed(2)) : 5.0;
+          const totalSum = allReviews.reduce((sum, r) => sum + (r.rating || 0), 0);
+          const avgRating = totalCount > 0 ? Number((totalSum / totalCount).toFixed(2)) : null;
 
           worker.ratingAvg = avgRating;
           worker.ratingCount = totalCount;
           await worker.save();
+        }
+
+        // 9b. Recalculate Service's Aggregate Rating & Review Count
+        if (booking.service) await recalculateServiceRating(booking.service);
+        if (Array.isArray(booking.cartItems)) {
+          for (const it of booking.cartItems) {
+            if (it.serviceId) await recalculateServiceRating(it.serviceId);
+          }
         }
 
         // 10. Dispatch Real-Time Notification to Worker
@@ -7787,6 +8506,8 @@ app.post(
       return res.status(200).json({
         success: true,
         message: 'Rating submitted successfully!',
+        rating: parsedRating,
+        review: savedReview,
         booking: formatBooking(booking),
       });
     } catch (err) {
@@ -8465,13 +9186,78 @@ app.get(['/api/worker/performance', '/api/worker/:workerId/performance'], authRe
   }
 });
 
+// 6B. Admin Warranty Policy Configuration (GET & UPDATE)
+app.get('/api/admin/warranty', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const config = await warrantyService.getOrCreateWarrantyConfig();
+    return res.json({
+      config,
+      auditHistory: Array.isArray(config.auditHistory) ? config.auditHistory : [],
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to load warranty policy.' });
+  }
+});
+
+async function handleAdminWarrantyUpdate(req, res) {
+  try {
+    const {
+      enabled,
+      defaultWarrantyDays,
+      categoryOverrides,
+      serviceOverrides,
+      effectiveFrom,
+      reason,
+    } = req.body || {};
+
+    const updated = await warrantyService.updateWarrantyConfig({
+      enabled,
+      defaultWarrantyDays,
+      categoryOverrides,
+      serviceOverrides,
+      effectiveFrom,
+      reason,
+      adminId: req.auth.sub,
+      adminName: req.auth.name || 'Admin',
+    });
+
+    await logFinancialAudit('ADMIN_WARRANTY_POLICY_UPDATE', 'GLOBAL_WARRANTY', req.auth.sub, 'admin', 0, {
+      enabled: updated.enabled,
+      defaultWarrantyDays: updated.defaultWarrantyDays,
+      reason: reason || '',
+    });
+
+    return res.json({
+      success: true,
+      config: updated,
+      auditHistory: Array.isArray(updated.auditHistory) ? updated.auditHistory : [],
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to update warranty policy.' });
+  }
+}
+
+app.put('/api/admin/warranty', authRequired, requireRoles('admin'), handleAdminWarrantyUpdate);
+app.patch('/api/admin/warranty', authRequired, requireRoles('admin'), handleAdminWarrantyUpdate);
+
 // 7. Admin Guarantees Management
 app.get('/api/admin/guarantees', authRequired, requireRoles('admin'), async (req, res) => {
   try {
+    const now = new Date();
+    // Auto-expire ACTIVE guarantees whose endDate has passed, preserving any active/resolved claims
+    await ServiceGuarantee.updateMany(
+      { status: 'ACTIVE', endDate: { $lt: now } },
+      { $set: { status: 'EXPIRED' } }
+    );
+    await HomeServiceRecord.updateMany(
+      { 'guarantee.status': 'ACTIVE', 'guarantee.endDate': { $lt: now } },
+      { $set: { 'guarantee.status': 'EXPIRED' } }
+    );
+
     const { status, search } = req.query;
     const query = {};
 
-    if (status && status !== 'ALL') {
+    if (status && status !== 'ALL' && status !== 'all') {
       query.status = status;
     }
 
@@ -8485,7 +9271,13 @@ app.get('/api/admin/guarantees', authRequired, requireRoles('admin'), async (req
       ];
     }
 
-    const guarantees = await ServiceGuarantee.find(query).sort({ createdAt: -1 });
+    const rawGuarantees = await ServiceGuarantee.find(query).sort({ createdAt: -1 }).lean();
+    const guarantees = rawGuarantees.map(g => {
+      if (g.status === 'ACTIVE' && g.endDate && new Date(g.endDate).getTime() < now.getTime()) {
+        return { ...g, status: 'EXPIRED' };
+      }
+      return g;
+    });
     return res.json({ guarantees, totalCount: guarantees.length });
   } catch (err) {
     return res.status(500).json({ error: 'Failed to retrieve admin guarantee records.' });
@@ -8495,6 +9287,12 @@ app.get('/api/admin/guarantees', authRequired, requireRoles('admin'), async (req
 // 8. Admin Guarantee Details
 app.get('/api/admin/guarantees/:id', authRequired, requireRoles('admin'), async (req, res) => {
   try {
+    const now = new Date();
+    await ServiceGuarantee.updateMany(
+      { status: 'ACTIVE', endDate: { $lt: now } },
+      { $set: { status: 'EXPIRED' } }
+    );
+
     const guarantee = await ServiceGuarantee.findOne({
       $or: [
         { guaranteeId: req.params.id },
@@ -8805,14 +9603,19 @@ function formatWorkerJob(b, workerIdOrUser) {
     distanceKm: typeof b.distanceKm === 'number' ? b.distanceKm : null,
     price: b.price || (b.priceNum ? `₹${b.priceNum}` : '₹499'),
     priceNum: b.priceNum || 499,
+    originalPriceNum: typeof b.originalPriceNum === 'number' ? b.originalPriceNum : (b.priceNum || 499),
+    approvedExtraAmount: typeof b.approvedExtraAmount === 'number' ? b.approvedExtraAmount : 0,
     priceBreakdown: b.priceBreakdown || null,
-    totalAmount: b.priceBreakdown?.totalAmount || b.priceNum || 499,
+    totalAmount: b.priceNum || b.priceBreakdown?.totalAmount || 499,
     basePrice: b.priceBreakdown?.basePrice || b.priceBreakdown?.itemSubtotal || b.priceNum || 499,
     payout: b.isGuaranteeRevisit ? '₹0 (Free Guarantee Revisit)' : `₹${Math.round((b.priceNum || 500) * 0.8)}`,
     payoutNum: b.isGuaranteeRevisit ? 0 : Math.round((b.priceNum || 500) * 0.8),
     platformCommission: b.isGuaranteeRevisit ? '₹0' : `₹${(b.priceNum || 500) - Math.round((b.priceNum || 500) * 0.8)}`,
     paymentMethod: b.paymentMethod || (b.paymentStatus && b.paymentStatus.includes('Cash') ? 'Cash on Service' : 'Pay Online'),
     paymentStatus: b.paymentStatus || 'PENDING',
+    codCollectedAt: b.codCollectedAt || null,
+    codCollectedBy: b.codCollectedBy || null,
+    codConfirmedAmount: typeof b.codConfirmedAmount === 'number' ? b.codConfirmedAmount : null,
     status: jobStatus,
     rawStatus: b.status,
     providerId: b.providerId,
@@ -8820,6 +9623,7 @@ function formatWorkerJob(b, workerIdOrUser) {
     etaMinutes: isAssigned ? b.etaMinutes : null,
     workStartedAt: isAssigned ? (b.workStartedAt || b.startedAt) : null,
     quote: b.quote,
+    extraQuotes: Array.isArray(b.extraQuotes) ? b.extraQuotes : [],
     timeChangeRequest: b.timeChangeRequest || null,
     journeyStartedAt: isAssigned ? b.journeyStartedAt : null,
     updatedAt: b.updatedAt || b.createdAt,
@@ -9351,14 +10155,24 @@ app.post(['/api/worker/jobs/:id/verify-otp-start', '/api/worker/jobs/:id/verify-
   }
 });
 
-// 12. Worker Submit In-Flight Quote
-app.post('/api/worker/jobs/:id/quote', authRequired, requireRoles('worker'), async (req, res) => {
+// 12. Worker Submit In-Flight Extra Work Quotation
+app.post(['/api/worker/jobs/:id/quote', '/api/worker/jobs/:id/extra-quotes'], authRequired, requireRoles('worker'), async (req, res) => {
   try {
     const booking = await transitionBooking(req.params.id, 'SUBMIT_QUOTE', req.auth, {
-      description: req.body.description,
-      amount: req.body.amount,
+      description: req.body?.description,
+      amount: req.body?.amount,
+      items: req.body?.items,
+      labourCharge: req.body?.labourCharge,
+      reason: req.body?.reason,
+      attachments: req.body?.attachments,
+      isDraft: Boolean(req.body?.isDraft),
     });
-    return res.json({ success: true, quote: booking.quote });
+    return res.json({
+      success: true,
+      quote: booking.quote,
+      extraQuotes: booking.extraQuotes || [],
+      job: formatWorkerJob(booking, req.auth.sub),
+    });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Failed to submit quote.' });
   }
@@ -9371,6 +10185,172 @@ app.post(['/api/worker/jobs/:id/finish-work', '/api/worker/jobs/:id/complete'], 
     return res.json({ success: true, job: formatWorkerJob(booking, req.auth.sub) });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message || 'Failed to finish work.' });
+  }
+});
+
+// 13B. Partner Confirm COD Cash Collection
+app.post(
+  [
+    '/api/worker/jobs/:id/collect-cash',
+    '/api/worker/jobs/:id/confirm-cod',
+    '/api/bookings/:id/cod/collect',
+  ],
+  authRequired,
+  requireRoles('worker', 'admin'),
+  async (req, res) => {
+  try {
+    const booking = await findBookingById(req.params.id);
+    if (!booking) return res.status(404).json({ error: 'Booking not found.' });
+
+    const isAdmin = req.auth.role === 'admin';
+    const workerMatch =
+      String(booking.providerId || '') === String(req.auth.sub) ||
+      String(booking.worker || '') === String(req.auth.sub);
+    if (!isAdmin && !workerMatch) {
+      return res.status(403).json({ error: 'Unauthorized. You are not assigned to this booking.' });
+    }
+
+    const normStatus = normalizeState(booking.status);
+    if (![BOOKING_STATES.WORK_FINISHED, BOOKING_STATES.COMPLETED, BOOKING_STATES.CUSTOMER_CONFIRMED].includes(normStatus)) {
+      return res.status(400).json({ error: 'Cash collection can only be confirmed after work is completed.' });
+    }
+
+    const isCodBooking =
+      !booking.paymentMethod ||
+      /cash|cod/i.test(String(booking.paymentMethod)) ||
+      /cash|cod/i.test(String(booking.paymentStatus || ''));
+    if (!isCodBooking) {
+      return res.status(400).json({ error: 'This booking is not a Cash on Delivery booking.' });
+    }
+
+    if (
+      booking.codCollectedAt ||
+      ['COD_COLLECTED', 'COLLECTED', 'PAID', 'Settled', 'SETTLED'].includes(booking.paymentStatus)
+    ) {
+      return res.status(409).json({
+        error: 'Cash collection has already been confirmed for this booking.',
+        code: 'DUPLICATE_COD_COLLECTION',
+        job: formatWorkerJob(booking, req.auth.sub),
+      });
+    }
+
+    const expectedAmount = Math.max(0, Math.round(Number(booking.priceNum || booking.priceBreakdown?.totalAmount || 0)));
+    if (req.body?.amount !== undefined) {
+      const providedAmount = Math.round(Number(req.body.amount));
+      if (isNaN(providedAmount) || Math.abs(providedAmount - expectedAmount) > 1) {
+        return res.status(400).json({
+          error: `Collected amount must match the booking balance due (₹${expectedAmount}).`,
+        });
+      }
+    }
+
+    const collectedAt = new Date();
+    const bookingId = booking.customId || booking.id || String(booking._id);
+
+    // Atomic update to prevent concurrent duplicate cash confirmation
+    const updatedBooking = await Booking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        codCollectedAt: null,
+        paymentStatus: { $nin: ['COD_COLLECTED', 'COLLECTED', 'PAID', 'Settled', 'SETTLED'] },
+      },
+      {
+        $set: {
+          paymentStatus: 'COD_COLLECTED',
+          codCollectedAt: collectedAt,
+          codCollectedBy: String(req.auth.sub),
+          codConfirmedAmount: expectedAmount,
+        },
+        $push: {
+          history: {
+            status: booking.status,
+            action: 'COD_CASH_COLLECTED',
+            at: collectedAt,
+            by: String(req.auth.sub),
+            note: `Partner confirmed ₹${expectedAmount} cash collected.`,
+          },
+        },
+      },
+      { new: true }
+    );
+
+    if (!updatedBooking) {
+      return res.status(409).json({
+        error: 'Cash collection has already been confirmed for this booking.',
+        code: 'DUPLICATE_COD_COLLECTION',
+      });
+    }
+
+    const paymentDoc = await Payment.findOneAndUpdate(
+      { bookingId },
+      {
+        $set: {
+          status: 'COD_COLLECTED',
+          amount: expectedAmount,
+          workerId: updatedBooking.providerId || String(req.auth.sub),
+          collectedBy: String(req.auth.sub),
+          collectedAt,
+          paidAt: collectedAt,
+          method: 'CASH_ON_DELIVERY',
+          provider: 'Cash on Delivery',
+        },
+        $setOnInsert: {
+          customId: `PAY-COD-${bookingId.replace(/^BK-/, '')}`,
+          bookingId,
+          customerId: updatedBooking.customerId,
+          currency: 'INR',
+        },
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+
+    await logFinancialAudit('COD_CASH_COLLECTED', bookingId, req.auth.sub, req.auth.role, expectedAmount, {
+      collectedAt: collectedAt.toISOString(),
+      paymentId: paymentDoc?.customId || null,
+    });
+
+    financeService.enqueueCodCollectionEvent({
+      booking: updatedBooking,
+      payment: paymentDoc,
+      collectedBy: req.auth.sub,
+      collectedAt,
+    }).catch(() => {});
+
+    const wsPayload = {
+      type: 'booking_status_updated',
+      bookingId,
+      status: updatedBooking.status,
+      paymentStatus: 'COD_COLLECTED',
+      codCollectedAt: collectedAt.toISOString(),
+      codConfirmedAmount: expectedAmount,
+      booking: formatBooking(updatedBooking),
+    };
+    broadcastToRoom(bookingId, wsPayload);
+    if (updatedBooking.customerId) broadcastToRoom(`user_${updatedBooking.customerId}`, wsPayload);
+    if (updatedBooking.providerId) broadcastToRoom(`user_${updatedBooking.providerId}`, wsPayload);
+    broadcastToAdmins(wsPayload);
+
+    if (updatedBooking.customerId) {
+      await createAndDispatchNotification({
+        recipientId: updatedBooking.customerId,
+        eventId: `evt_cod_collected_${bookingId}`,
+        type: 'PAYMENT_CONFIRMED',
+        title: 'Cash Payment Confirmed',
+        body: `Partner confirmed receipt of ₹${expectedAmount} cash for booking #${bookingId}.`,
+        bookingId,
+      }).catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      message: `Cash collection of ₹${expectedAmount} confirmed.`,
+      payment: paymentDoc,
+      job: formatWorkerJob(updatedBooking, req.auth.sub),
+      booking: formatBooking(updatedBooking),
+    });
+  } catch (err) {
+    console.error('[COD Collection Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to confirm cash collection.' });
   }
 });
 
@@ -9774,6 +10754,16 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
 
   broadcastToUsers([receiverId, receiverAltId].filter(Boolean), incomingPayload);
 
+  sendIncomingCallPush({
+    receiverId,
+    receiverRole: callSession.receiverRole,
+    callSessionId: callSession.callSessionId,
+    bookingId: booking.customId || booking.id,
+    callerId: req.auth.sub,
+    callerName: req.auth.name,
+    callerRole: req.auth.role,
+  });
+
   // Push notification for incoming call (high-priority alert to wake recipient device)
   try {
     await createAndDispatchNotification({
@@ -9818,16 +10808,27 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
   });
 });
 
-function sendIncomingCallPush({ receiverId, receiverRole, callSessionId, bookingId, callerId, callerName, callerRole }) {
+const CALL_RING_TIMEOUT_MS = Math.max(10000, Number(process.env.CALL_RING_TIMEOUT_MS || 35000));
+
+function sendIncomingCallPush({
+  receiverId,
+  receiverRole,
+  callSessionId,
+  bookingId,
+  callerId,
+  callerName,
+  callerRole,
+}) {
   if (!receiverId || !callSessionId) return;
   const appType = (receiverRole === 'worker' || receiverRole === 'partner') ? 'partner' : 'customer';
   fcmService.sendToUser(
     receiverId,
     {
       title: `Incoming call from ${callerName || 'HomeStepIn'}`,
-      body: `Calling regarding Booking #${bookingId || ''}`,
+      body: `Calling regarding Booking #${bookingId}`,
       data: {
         type: 'INCOMING_CALL',
+        eventType: 'INCOMING_CALL',
         callSessionId: String(callSessionId),
         callId: String(callSessionId),
         bookingId: bookingId ? String(bookingId) : '',
@@ -9887,21 +10888,6 @@ app.post('/api/bookings/:id/call/:callSessionId/accept', authRequired, async (re
     });
   }
 
-  if (session.status === 'CALL_ENDED') {
-    return res.status(409).json({ error: 'Call has already ended.', code: 'CALL_ALREADY_ENDED' });
-  }
-
-  if (session.status === 'CALL_CONNECTED') {
-    const activeIceServers = resolveWebRtcIceServers(req.auth);
-    return res.json({
-      success: true,
-      alreadyConnected: true,
-      status: 'CALL_CONNECTED',
-      connectedAt: session.connectedAt,
-      iceServers: activeIceServers,
-    });
-  }
-
   session.status = 'CALL_CONNECTED';
   session.connectedAt = new Date();
   await session.save();
@@ -9930,6 +10916,8 @@ app.post('/api/bookings/:id/call/:callSessionId/accept', authRequired, async (re
   broadcastToRoom(`user_${session.callerId}`, connectedPayload);
   broadcastToRoom(`user_${session.receiverId}`, connectedPayload);
 
+  sendCallDismissPush(session.receiverId, session.receiverRole, session.callSessionId, session.bookingId, 'accepted');
+
   const activeIceServers = resolveWebRtcIceServers(req.auth);
 
   return res.json({
@@ -9941,17 +10929,32 @@ app.post('/api/bookings/:id/call/:callSessionId/accept', authRequired, async (re
 });
 
 // 5. End / Reject In-App Call
-app.post('/api/bookings/:id/call/:callSessionId/end', authRequired, async (req, res) => {
+app.post(['/api/bookings/:id/call/:callSessionId/end', '/api/bookings/:id/call/:callSessionId/decline'], optionalAuth, async (req, res) => {
   const session = await CallSession.findOne({ callSessionId: req.params.callSessionId });
   if (!session) return res.status(404).json({ error: 'Call session not found.' });
 
-  const authUserIds = [req.auth.sub, req.auth.id, req.auth.customId, req.auth._id].filter(Boolean).map(String);
-  const isAuthorized = authUserIds.includes(String(session.callerId)) ||
-                       authUserIds.includes(String(session.receiverId)) ||
-                       req.auth.role === 'admin';
+  // Idempotency: if already ended or rejected, return current state
+  if (session.status === 'CALL_ENDED' || session.status === 'CALL_REJECTED') {
+    return res.json({ success: true, status: session.status, durationSeconds: session.durationSeconds || 0, endReason: session.endReason });
+  }
 
-  if (!isAuthorized) {
-    return res.status(403).json({ error: 'Unauthorized to terminate this call session.' });
+  // If authenticated, check participant authorization
+  if (req.auth) {
+    const authUserIds = [req.auth.sub, req.auth.id, req.auth.customId, req.auth._id].filter(Boolean).map(String);
+    const isAuthorized = authUserIds.includes(String(session.callerId)) ||
+                         authUserIds.includes(String(session.receiverId)) ||
+                         req.auth.role === 'admin';
+    if (!isAuthorized) {
+      return res.status(403).json({ error: 'Unauthorized to terminate this call session.' });
+    }
+  } else {
+    // Unauthenticated decline from background notification receiver:
+    // Only allow declining if call is currently ringing or initiated
+    const { reason } = req.body;
+    const isReject = reason === 'declined' || session.status === 'CALL_RINGING';
+    if (!isReject || (session.status !== 'CALL_RINGING' && session.status !== 'CALL_INITIATED')) {
+      return res.status(401).json({ error: 'Authentication required to end connected call.' });
+    }
   }
 
   const { reason } = req.body;
@@ -9989,6 +10992,9 @@ app.post('/api/bookings/:id/call/:callSessionId/end', authRequired, async (req, 
   broadcastToRoom(session.bookingId, endPayload);
   broadcastToRoom(`user_${session.callerId}`, endPayload);
   broadcastToRoom(`user_${session.receiverId}`, endPayload);
+
+  sendCallDismissPush(session.receiverId, session.receiverRole, session.callSessionId, session.bookingId, session.endReason || 'ended');
+  sendCallDismissPush(session.callerId, session.callerRole, session.callSessionId, session.bookingId, session.endReason || 'ended');
 
   return res.json({ success: true, status: session.status, durationSeconds: duration, endReason: session.endReason });
 });
@@ -10040,71 +11046,57 @@ app.get('/api/webrtc/ice-servers', authRequired, (req, res) => {
 
 // Register Device Push / OneSignal Subscription Token (Multi-Device Safe & JWT-Authenticated)
 async function handleRegisterPushToken(req, res) {
-  const token = req.body.token || req.body.subscriptionId || req.body.pushToken || req.body.fcmToken;
-  const explicitFcmToken = req.body.fcmToken ? String(req.body.fcmToken).trim() : null;
-  const platform = req.body.platform || 'android';
-  const deviceId = req.body.deviceId;
-  if (!token && !explicitFcmToken) return res.status(400).json({ error: 'Push subscription token string is required.' });
+  const token = req.body.token || req.body.subscriptionId || req.body.playerId || req.body.pushToken;
+  const { deviceId, platform } = req.body;
+  if (!token) return res.status(400).json({ error: 'Push subscription token string is required.' });
 
   const user = await findUserByIdOrIdentifier(req.auth.sub);
   if (!user) return res.status(404).json({ error: 'User not found.' });
 
-  const cleanToken = token ? String(token).trim() : explicitFcmToken;
+  const cleanToken = String(token).trim();
   const cleanPlatform = ['android', 'ios', 'web'].includes(platform) ? platform : 'android';
   const cleanDeviceId = deviceId || `dev_${Date.now()}_${Math.floor(100 + Math.random() * 900)}`;
-  const reqAppType = String(req.body.appType || '').toLowerCase();
-  const resolvedAppType = ['customer', 'partner'].includes(reqAppType)
-    ? reqAppType
-    : ((user.role === 'worker' || user.role === 'partner') ? 'partner' : 'customer');
 
-  // 1. Update pushSubscriptions (OneSignal) when a subscription token is provided
-  if (cleanToken) {
-    if (!user.pushSubscriptions) user.pushSubscriptions = [];
-    const existingSubIdx = user.pushSubscriptions.findIndex(
-      s => s.subscriptionId === cleanToken || (deviceId && s.deviceId === deviceId)
-    );
-    if (existingSubIdx !== -1) {
-      user.pushSubscriptions[existingSubIdx].subscriptionId = cleanToken;
-      if (deviceId) user.pushSubscriptions[existingSubIdx].deviceId = cleanDeviceId;
-      user.pushSubscriptions[existingSubIdx].platform = cleanPlatform;
-      user.pushSubscriptions[existingSubIdx].lastSeenAt = new Date();
-    } else {
-      user.pushSubscriptions.push({
-        subscriptionId: cleanToken,
-        deviceId: cleanDeviceId,
-        platform: cleanPlatform,
-        lastSeenAt: new Date(),
-      });
-    }
-    if (user.pushSubscriptions.length > 10) {
-      user.pushSubscriptions = user.pushSubscriptions.slice(-10);
-    }
+  // 1. Update pushSubscriptions (OneSignal)
+  if (!user.pushSubscriptions) user.pushSubscriptions = [];
+  const existingSubIdx = user.pushSubscriptions.findIndex(
+    s => s.subscriptionId === cleanToken || (deviceId && s.deviceId === deviceId)
+  );
+  if (existingSubIdx !== -1) {
+    user.pushSubscriptions[existingSubIdx].subscriptionId = cleanToken;
+    if (deviceId) user.pushSubscriptions[existingSubIdx].deviceId = cleanDeviceId;
+    user.pushSubscriptions[existingSubIdx].platform = cleanPlatform;
+    user.pushSubscriptions[existingSubIdx].lastSeenAt = new Date();
+  } else {
+    user.pushSubscriptions.push({
+      subscriptionId: cleanToken,
+      deviceId: cleanDeviceId,
+      platform: cleanPlatform,
+      lastSeenAt: new Date(),
+    });
+  }
+  if (user.pushSubscriptions.length > 10) {
+    user.pushSubscriptions = user.pushSubscriptions.slice(-10);
   }
 
-  // 2. Store real FCM token with strict appType separation
-  const fcmCandidate = explicitFcmToken || (cleanToken && !cleanToken.startsWith('dev_') && cleanToken.length > 40 ? cleanToken : null);
-  if (fcmCandidate) {
-    if (!user.fcmTokens) user.fcmTokens = [];
-    const existingFcmIdx = user.fcmTokens.findIndex(
-      t => t.token === fcmCandidate || (deviceId && t.deviceId === deviceId && (!t.appType || t.appType === resolvedAppType))
-    );
-    if (existingFcmIdx !== -1) {
-      user.fcmTokens[existingFcmIdx].token = fcmCandidate;
-      user.fcmTokens[existingFcmIdx].appType = resolvedAppType;
-      user.fcmTokens[existingFcmIdx].platform = cleanPlatform;
-      user.fcmTokens[existingFcmIdx].lastSeenAt = new Date();
-    } else {
-      user.fcmTokens.push({
-        token: fcmCandidate,
-        deviceId: cleanDeviceId,
-        appType: resolvedAppType,
-        platform: cleanPlatform,
-        lastSeenAt: new Date(),
-      });
-    }
-    if (user.fcmTokens.length > 10) {
-      user.fcmTokens = user.fcmTokens.slice(-10);
-    }
+  // 2. Backward compatibility mirror in fcmTokens
+  if (!user.fcmTokens) user.fcmTokens = [];
+  const existingFcmIdx = user.fcmTokens.findIndex(
+    t => t.token === cleanToken || (deviceId && t.deviceId === deviceId)
+  );
+  if (existingFcmIdx !== -1) {
+    user.fcmTokens[existingFcmIdx].token = cleanToken;
+    user.fcmTokens[existingFcmIdx].lastSeenAt = new Date();
+  } else {
+    user.fcmTokens.push({
+      token: cleanToken,
+      deviceId: cleanDeviceId,
+      platform: cleanPlatform,
+      lastSeenAt: new Date(),
+    });
+  }
+  if (user.fcmTokens.length > 10) {
+    user.fcmTokens = user.fcmTokens.slice(-10);
   }
 
   // 3. Mark worker as online upon active push subscription registration
@@ -10129,8 +11121,7 @@ app.post('/api/auth/fcm-token', authRequired, handleRegisterPushToken);
 
 // Deregister Device Push Token (Logout & Account Switching Safety)
 async function handleDeregisterPushToken(req, res) {
-  const token = req.body.token || req.body.subscriptionId || req.body.pushToken || req.body.fcmToken || req.query.token;
-  const fcmToken = req.body.fcmToken ? String(req.body.fcmToken).trim() : null;
+  const token = req.body.token || req.body.subscriptionId || req.body.pushToken || req.query.token;
   const deviceId = req.body.deviceId || req.query.deviceId;
 
   const user = await findUserByIdOrIdentifier(req.auth.sub);
@@ -10142,7 +11133,7 @@ async function handleDeregisterPushToken(req, res) {
     }
     if (user.fcmTokens) {
       user.fcmTokens = user.fcmTokens.filter(
-        t => (token ? t.token !== String(token).trim() : true) && (fcmToken ? t.token !== fcmToken : true) && (deviceId ? t.deviceId !== deviceId : true)
+        t => (token ? t.token !== String(token).trim() : true) && (deviceId ? t.deviceId !== deviceId : true)
       );
     }
     await user.save();
@@ -10184,7 +11175,6 @@ app.get('/api/notifications/public-config', async (req, res) => {
     customerConfigured: Boolean(customerConfig.isConfigured),
     partnerConfigured: Boolean(partnerConfig.isConfigured),
     partnerHasDedicatedKey: Boolean(process.env.ONESIGNAL_PARTNER_REST_API_KEY && process.env.ONESIGNAL_PARTNER_REST_API_KEY !== process.env.ONESIGNAL_REST_API_KEY),
-    fcm: fcmService.getFcmStatus(),
     envKeyScan,
   };
 
@@ -10358,28 +11348,276 @@ app.delete('/api/notifications/:id', authRequired, async (req, res) => {
 });
 
 // ── CUSTOMER COMPLAINTS & DISPUTES APIS ─────────────────────────────
-app.post('/api/complaints', authRequired, async (req, res) => {
-  const { subject, description, bookingId } = req.body;
-  if (!subject) return res.status(400).json({ error: 'Subject is required.' });
+async function getCallerUserIds(req) {
+  const ids = [String(req.auth.sub)];
+  const caller = await User.findOne({
+    $or: [{ customId: req.auth.sub }, { _id: /^[0-9a-fA-F]{24}$/.test(req.auth.sub) ? req.auth.sub : null }],
+  }).select('_id customId name phone email').lean();
+  if (caller) {
+    if (caller._id) ids.push(String(caller._id));
+    if (caller.customId) ids.push(String(caller.customId));
+  }
+  return { ids: Array.from(new Set(ids)), caller };
+}
 
-  const customId = `CMP-${Date.now().toString().slice(-6)}`;
-  const complaint = await Complaint.create({
-    customId,
-    customerId: req.auth.sub,
-    customerName: req.auth.name || 'Customer',
-    bookingId: bookingId || null,
-    subject: subject.trim(),
-    description: description ? description.trim() : subject.trim(),
-    status: 'Open',
-  });
+async function notifyAdminsOfNewComplaint(serializedComplaint) {
+  try {
+    const admins = await User.find({ role: 'admin' }).select('_id customId').lean();
+    const seenAdminIds = new Set();
+    for (const adm of admins) {
+      const targetId = adm.customId || String(adm._id);
+      if (!targetId || seenAdminIds.has(targetId)) continue;
+      seenAdminIds.add(targetId);
+      await createAndDispatchNotification({
+        recipientId: targetId,
+        eventId: `evt_complaint_new_${serializedComplaint.complaintId}_${targetId}`,
+        type: 'NEW_COMPLAINT',
+        title: `New Complaint: ${serializedComplaint.category}`,
+        body: `${serializedComplaint.customerName}: ${serializedComplaint.subject}`,
+        bookingId: serializedComplaint.bookingId || undefined,
+        data: {
+          complaintId: serializedComplaint.complaintId,
+          category: serializedComplaint.category,
+          customerId: serializedComplaint.customerId,
+        },
+      });
+    }
+  } catch (err) {
+    console.warn('[Complaint Admin Notify Warning]:', err.message);
+  }
+}
 
-  return res.status(201).json(complaint);
+app.post(['/api/customer/complaints', '/api/complaints'], authRequired, async (req, res) => {
+  try {
+    const { subject, description, bookingId, category, attachments } = req.body || {};
+    const cleanSubject = String(subject || '').trim();
+    const cleanDescription = String(description || '').trim();
+
+    if (!cleanSubject || cleanSubject.length < 3) {
+      return res.status(400).json({ error: 'Complaint subject must be at least 3 characters.' });
+    }
+    if (!cleanDescription || cleanDescription.length < 5) {
+      return res.status(400).json({ error: 'Complaint description must be at least 5 characters.' });
+    }
+
+    const { ids: callerIds, caller } = await getCallerUserIds(req);
+    const canonicalCategory = complaintService.normalizeComplaintCategory(category);
+    const cleanBookingId = bookingId ? String(bookingId).trim() : null;
+
+    let linkedBooking = null;
+    let bookingSummary = null;
+    let workerId = null;
+
+    if (cleanBookingId) {
+      linkedBooking = await Booking.findOne({
+        $or: [
+          { customId: cleanBookingId },
+          { _id: /^[0-9a-fA-F]{24}$/.test(cleanBookingId) ? cleanBookingId : null },
+        ],
+      }).lean();
+
+      if (!linkedBooking) {
+        return res.status(404).json({ error: 'Selected booking was not found.' });
+      }
+
+      const bookingOwnerIds = [
+        linkedBooking.customerId ? String(linkedBooking.customerId) : null,
+        linkedBooking.customer ? String(linkedBooking.customer) : null,
+      ].filter(Boolean);
+
+      const isOwner = bookingOwnerIds.some(ownerId => callerIds.includes(ownerId));
+      if (!isOwner && req.auth.role !== 'admin') {
+        return res.status(403).json({ error: 'You cannot submit a complaint for another customer\'s booking.' });
+      }
+
+      workerId = linkedBooking.providerId || (linkedBooking.worker ? String(linkedBooking.worker) : null);
+      bookingSummary = {
+        service: linkedBooking.service || '',
+        category: linkedBooking.category || '',
+        status: linkedBooking.status || '',
+        scheduledDate: linkedBooking.scheduledDate || '',
+        scheduledSlot: linkedBooking.scheduledSlot || '',
+        totalAmount: Number(linkedBooking.totalAmount || 0),
+        providerName: linkedBooking.providerName || '',
+      };
+    }
+
+    // Prevent duplicate submissions within a 60-second window for the same customer, subject, and bookingId
+    const dedupeSince = new Date(Date.now() - 60 * 1000);
+    const duplicate = await Complaint.findOne({
+      customerId: { $in: callerIds },
+      bookingId: linkedBooking ? (linkedBooking.customId || String(linkedBooking._id)) : null,
+      subject: cleanSubject,
+      createdAt: { $gte: dedupeSince },
+    }).lean();
+
+    if (duplicate) {
+      return res.status(409).json({
+        error: 'This complaint was already submitted moments ago.',
+        complaint: complaintService.serializeComplaint(duplicate),
+      });
+    }
+
+    const complaintCode = `CMP-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+    const customerName = caller?.name || req.auth.name || 'Customer';
+    const customerPhone = caller?.phone || '';
+    const customerEmail = caller?.email || req.auth.email || '';
+    const cleanAttachments = Array.isArray(attachments)
+      ? attachments.filter(a => typeof a === 'string' && a.trim().length > 0).slice(0, 5)
+      : [];
+
+    const now = new Date();
+    const created = await Complaint.create({
+      complaintId: complaintCode,
+      customId: complaintCode,
+      customerId: caller?.customId || String(req.auth.sub),
+      customer: caller?._id || undefined,
+      customerName,
+      customerPhone,
+      customerEmail,
+      bookingId: linkedBooking ? (linkedBooking.customId || String(linkedBooking._id)) : null,
+      booking: linkedBooking?._id || undefined,
+      bookingSummary,
+      workerId,
+      category: canonicalCategory,
+      subject: cleanSubject,
+      description: cleanDescription,
+      attachments: cleanAttachments,
+      status: 'SUBMITTED',
+      statusHistory: [
+        {
+          status: 'SUBMITTED',
+          at: now,
+          by: caller?.customId || String(req.auth.sub),
+          byName: customerName,
+          byRole: 'customer',
+          note: 'Complaint submitted by customer.',
+        },
+      ],
+      history: [{ status: 'SUBMITTED', at: now, by: customerName, note: 'Complaint submitted.' }],
+    });
+
+    const serialized = complaintService.serializeComplaint(created);
+    const counts = await complaintService.getComplaintCountsFromDb();
+
+    // Real-time WebSocket broadcast to Admin dashboard
+    broadcastToAdmins({
+      type: 'COMPLAINT_CREATED',
+      complaint: serialized,
+      counts,
+    });
+
+    // Notify Admins via FCM / persistent notification
+    notifyAdminsOfNewComplaint(serialized);
+
+    return res.status(201).json({ success: true, complaint: serialized });
+  } catch (err) {
+    console.error('[Create Complaint Error]:', err);
+    return res.status(500).json({ error: 'Failed to submit complaint.' });
+  }
 });
 
-app.get('/api/complaints', authRequired, async (req, res) => {
-  const query = req.auth.role === 'admin' ? {} : { customerId: req.auth.sub };
-  const complaints = await Complaint.find(query).sort({ createdAt: -1 }).lean();
-  return res.json({ complaints });
+app.get(['/api/customer/complaints', '/api/complaints'], authRequired, async (req, res) => {
+  try {
+    let query = {};
+    if (req.auth.role !== 'admin') {
+      const { ids: callerIds } = await getCallerUserIds(req);
+      query = { customerId: { $in: callerIds } };
+    }
+    const docs = await Complaint.find(query).sort({ createdAt: -1 }).lean();
+    const complaints = docs.map(complaintService.serializeComplaint);
+    return res.json({ complaints });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to load complaints.' });
+  }
+});
+
+app.get('/api/customer/complaints/:id', authRequired, async (req, res) => {
+  try {
+    const { ids: callerIds } = await getCallerUserIds(req);
+    const doc = await Complaint.findOne({
+      $or: [
+        { complaintId: req.params.id },
+        { customId: req.params.id },
+        { _id: /^[0-9a-fA-F]{24}$/.test(req.params.id) ? req.params.id : null },
+      ],
+    }).lean();
+
+    if (!doc) return res.status(404).json({ error: 'Complaint not found.' });
+    if (req.auth.role !== 'admin' && !callerIds.includes(String(doc.customerId))) {
+      return res.status(403).json({ error: 'You are not authorized to view this complaint.' });
+    }
+    return res.json({ complaint: complaintService.serializeComplaint(doc) });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to load complaint details.' });
+  }
+});
+
+app.post(['/api/customer/complaints/:id/messages', '/api/complaints/:id/messages'], authRequired, async (req, res) => {
+  try {
+    const messageText = String(req.body?.message || '').trim();
+    if (!messageText) {
+      return res.status(400).json({ error: 'Follow-up message cannot be empty.' });
+    }
+
+    const { ids: callerIds, caller } = await getCallerUserIds(req);
+    const complaint = await Complaint.findOne({
+      $or: [
+        { complaintId: req.params.id },
+        { customId: req.params.id },
+        { _id: /^[0-9a-fA-F]{24}$/.test(req.params.id) ? req.params.id : null },
+      ],
+    });
+
+    if (!complaint) return res.status(404).json({ error: 'Complaint not found.' });
+    if (req.auth.role !== 'admin' && !callerIds.includes(String(complaint.customerId))) {
+      return res.status(403).json({ error: 'You are not authorized to update this complaint.' });
+    }
+
+    const currentStatus = complaintService.normalizeComplaintStatus(complaint.status);
+    if (['RESOLVED', 'REJECTED', 'CLOSED'].includes(currentStatus) && req.auth.role !== 'admin') {
+      return res.status(400).json({ error: `Cannot add follow-up messages when complaint is ${currentStatus}.` });
+    }
+
+    const senderRole = req.auth.role === 'admin' ? 'admin' : 'customer';
+    const senderName = caller?.name || req.auth.name || (senderRole === 'admin' ? 'Admin' : 'Customer');
+
+    if (!Array.isArray(complaint.followUpMessages)) complaint.followUpMessages = [];
+    complaint.followUpMessages.push({
+      senderId: caller?.customId || String(req.auth.sub),
+      senderName,
+      senderRole,
+      message: messageText,
+      createdAt: new Date(),
+    });
+
+    // If customer replies while WAITING_FOR_CUSTOMER, move back to UNDER_REVIEW
+    if (senderRole === 'customer' && currentStatus === 'WAITING_FOR_CUSTOMER') {
+      complaint.status = 'UNDER_REVIEW';
+      if (!Array.isArray(complaint.statusHistory)) complaint.statusHistory = [];
+      complaint.statusHistory.push({
+        status: 'UNDER_REVIEW',
+        at: new Date(),
+        by: caller?.customId || String(req.auth.sub),
+        byName: senderName,
+        byRole: 'customer',
+        note: 'Customer replied to follow-up request.',
+      });
+    }
+
+    await complaint.save();
+    const serialized = complaintService.serializeComplaint(complaint);
+    const counts = await complaintService.getComplaintCountsFromDb();
+
+    broadcastToAdmins({ type: 'COMPLAINT_UPDATED', complaint: serialized, counts });
+    if (complaint.customerId) {
+      broadcastToRoom(`user_${complaint.customerId}`, { type: 'COMPLAINT_UPDATED', complaint: serialized });
+    }
+
+    return res.json({ success: true, complaint: serialized });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to post follow-up message.' });
+  }
 });
 
 // ── 7. ADMIN OPERATIONS CONTROL CENTER DOMAIN ────────────────────────
@@ -10473,7 +11711,7 @@ async function handleGetAdminMetrics(req, res) {
     User.countDocuments({ role: { $in: CANONICAL_WORKER_ROLES }, online: true }),
     User.countDocuments({ role: { $in: CANONICAL_WORKER_ROLES }, kycStatus: { $in: ['pending', 'needs_review', 'Pending'] } }),
     Complaint.countDocuments(),
-    Complaint.countDocuments({ status: { $in: ['Open', 'In Review', 'Under Review'] } }),
+    Complaint.countDocuments({ status: { $in: complaintService.ACTIVE_COMPLAINT_STATUS_VARIANTS } }),
     Payment.find({ status: { $in: ['PAID', 'SUCCESS', 'Captured', 'COMPLETED'] } }).select('bookingId amount createdAt').lean(),
     Booking.find({
       $or: [
@@ -10632,7 +11870,7 @@ app.get('/api/admin/live-ops', authRequired, requireRoles('admin'), async (req, 
       employeeId: w.employeeId,
       services: w.services || [],
       serviceArea: w.serviceArea || 'Bengaluru',
-      ratingAvg: w.ratingAvg || 4.9,
+      ratingAvg: typeof w.ratingAvg === 'number' ? w.ratingAvg : null,
       status: w.status,
       online: true,
       currentJobId: activeBookings.find(b => b.providerId === (w.customId || w._id.toString()))?.customId || null,
@@ -11071,7 +12309,7 @@ function formatWorkerProfile(w) {
     services: w.services || [],
     serviceArea: w.serviceArea || 'Bengaluru',
     serviceRadiusKm: w.serviceRadiusKm || 15,
-    ratingAvg: w.ratingAvg || 4.9,
+    ratingAvg: typeof w.ratingAvg === 'number' ? w.ratingAvg : null,
     ratingCount: w.ratingCount || 0,
     online: Boolean(w.online),
     todayEarnings: w.todayEarnings || 0,
@@ -12338,159 +13576,6 @@ app.get('/api/admin/services/:id/image', authRequired, requireRoles('admin'), as
 // List All Services (Admin-Only: returns both visible and hidden services)
 app.get('/api/admin/services', authRequired, requireRoles('admin'), async (req, res) => {
   const { search, category, status, sort } = req.query;
-  const filter = {};
-
-  if (category && category !== 'all') {
-    filter.category = category;
-  }
-
-  if (status === 'visible') {
-    filter.$or = [{ is_visible: true, active: true }, { is_visible: true, active: { $ne: false } }];
-  } else if (status === 'hidden') {
-    filter.$or = [{ is_visible: false }, { active: false }];
-  }
-
-  if (search && search.trim()) {
-    const q = search.trim();
-    filter.$or = [
-      { name: new RegExp(q, 'i') },
-      { shortName: new RegExp(q, 'i') },
-      { customId: new RegExp(q, 'i') },
-      { category: new RegExp(q, 'i') },
-      { description: new RegExp(q, 'i') },
-    ];
-  }
-
-  let sortObj = { displayOrder: 1, createdAt: -1 };
-  if (sort === 'name') sortObj = { name: 1 };
-  else if (sort === 'price_asc') sortObj = { priceNum: 1 };
-  else if (sort === 'price_desc') sortObj = { priceNum: -1 };
-  else if (sort === 'newest') sortObj = { createdAt: -1 };
-  else if (sort === 'oldest') sortObj = { createdAt: 1 };
-
-  const services = await Service.find(filter).sort(sortObj).lean();
-  const allServices = await Service.find().lean();
-  const categories = await Category.find().sort({ sortOrder: 1, name: 1 }).lean();
-
-  const total = allServices.length;
-  const visible = allServices.filter(s => s.is_visible !== false && s.active !== false).length;
-  const hidden = total - visible;
-  const uniqueCats = Array.from(new Set(allServices.map(s => s.category).filter(Boolean)));
-
-  return res.json({
-    services,
-    categories,
-    stats: {
-      total,
-      visible,
-      hidden,
-      categoriesCount: uniqueCats.length,
-    },
-  });
-});
-
-// List Categories (Admin-Only)
-app.get('/api/admin/categories', authRequired, requireRoles('admin'), async (req, res) => {
-  const categories = await Category.find().sort({ sortOrder: 1, name: 1 }).lean();
-  return res.json({ categories });
-});
-
-// Create Category Handler (Reused by /api/admin/categories and /api/categories)
-async function handleAdminCreateCategory(req, res) {
-  const { name, description } = req.body;
-  if (!name || typeof name !== 'string' || !name.trim()) {
-    return res.status(400).json({ error: 'Category name is required.' });
-  }
-
-  const trimmedName = name.trim();
-  if (trimmedName.length < 2 || trimmedName.length > 60) {
-    return res.status(400).json({ error: 'Category name must be between 2 and 60 characters.' });
-  }
-
-  // Case-insensitive duplicate check
-  const escaped = trimmedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const existing = await Category.findOne({
-    name: { $regex: new RegExp(`^${escaped}$`, 'i') },
-  });
-
-  if (existing) {
-    return res.status(409).json({ error: `Category "${trimmedName}" already exists.` });
-  }
-
-  // Generate unique slug
-  let baseSlug = trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'category';
-  let slug = baseSlug;
-  let suffix = 1;
-  while (await Category.findOne({ slug })) {
-    slug = `${baseSlug}-${suffix++}`;
-  }
-
-  const count = await Category.countDocuments();
-  const createdCategory = await Category.create({
-    name: trimmedName,
-    slug,
-    description: (description || '').trim(),
-    sortOrder: count + 1,
-    active: true,
-  });
-
-  // Invalidate performance cache so all surfaces see the new category immediately
-  invalidateCatalogCache();
-
-  return res.status(201).json({
-    success: true,
-    message: 'Category created successfully.',
-    category: {
-      _id: createdCategory._id.toString(),
-      name: createdCategory.name,
-      slug: createdCategory.slug,
-      description: createdCategory.description,
-      sortOrder: createdCategory.sortOrder,
-      active: createdCategory.active,
-      createdAt: createdCategory.createdAt,
-      updatedAt: createdCategory.updatedAt,
-    },
-  });
-}
-
-app.post('/api/admin/categories', authRequired, requireRoles('admin'), handleAdminCreateCategory);
-app.post('/api/categories', authRequired, requireRoles('admin'), handleAdminCreateCategory);
-
-// Create New Service (Admin-Only)
-app.post('/api/admin/services', authRequired, requireRoles('admin'), async (req, res) => {
-  const {
-    name,
-    shortName,
-    category,
-    description,
-    detailedDescription,
-    icon,
-    imageUrl,
-    images,
-    priceStart,
-    priceNum,
-    discount,
-    finalPrice,
-    priceUnit,
-    minCharge,
-    badge,
-    highlights,
-    features,
-    inclusions,
-    exclusions,
-    instructions,
-    requirements,
-    duration,
-    durationMinutes,
-    displayOrder,
-    popular,
-    featured,
-    is_visible,
-    active,
-  } = req.body;
-
-  if (!name || !category) return res.status(400).json({ error: 'Name and Category are required.' });
-
   const existing = await Service.findOne({ name: name.trim() });
   if (existing) return res.status(409).json({ error: 'A service with this name already exists.' });
 
@@ -12538,6 +13623,8 @@ app.post('/api/admin/services', authRequired, requireRoles('admin'), async (req,
     displayOrder: Number(displayOrder) || 0,
     popular: Boolean(popular),
     featured: Boolean(featured),
+    deepInspectionExtra: req.body.deepInspectionExtra !== undefined ? Math.max(0, Number(req.body.deepInspectionExtra) || 0) : 300,
+    packages: Array.isArray(req.body.packages) ? req.body.packages : [],
     is_visible: visibleState,
     active: visibleState,
   });
@@ -12602,6 +13689,12 @@ app.put('/api/admin/services/:id', authRequired, requireRoles('admin'), async (r
   if (req.body.displayOrder !== undefined) service.displayOrder = Number(req.body.displayOrder);
   if (req.body.popular !== undefined) service.popular = Boolean(req.body.popular);
   if (req.body.featured !== undefined) service.featured = Boolean(req.body.featured);
+  if (req.body.deepInspectionExtra !== undefined) {
+    service.deepInspectionExtra = Math.max(0, Number(req.body.deepInspectionExtra) || 0);
+  }
+  if (Array.isArray(req.body.packages)) {
+    service.packages = req.body.packages;
+  }
 
   if (typeof req.body.is_visible === 'boolean') {
     service.is_visible = req.body.is_visible;
@@ -13064,58 +14157,158 @@ app.get('/api/admin/coupons-overview', authRequired, requireRoles('admin'), asyn
 
 // 8. Payments, Financials & Refunds
 app.get('/api/admin/financials', authRequired, requireRoles('admin'), async (req, res) => {
-  const payments = await Payment.find().sort({ createdAt: -1 }).lean();
-  const completedBookings = await Booking.find({
-    $or: [
-      {
-        status: {
-          $in: [
-            BOOKING_STATES.COMPLETED,
-            BOOKING_STATES.WORK_FINISHED,
-            BOOKING_STATES.CUSTOMER_CONFIRMED,
-            BOOKING_STATES.PAYMENT_COMPLETED,
-            'Completed',
-            'COMPLETED',
-            'PAYMENT_SETTLED',
-            'Finished',
-            'Settled',
-          ],
-        },
-      },
-      { paymentStatus: { $in: ['PAID', 'Settled', 'Paid', 'PAID ONLINE', 'Cash on Service', 'SUCCESS'] } },
-    ],
-  }).sort({ createdAt: -1 }).lean();
+  const [payments, allBookings] = await Promise.all([
+    Payment.find().sort({ createdAt: -1 }).lean(),
+    Booking.find().sort({ createdAt: -1 }).lean(),
+  ]);
 
-  const paidBookingIds = new Set(payments.filter(p => ['PAID', 'SUCCESS', 'Captured', 'COMPLETED'].includes(p.status)).map(p => String(p.bookingId)));
-  const bookingRevenue = completedBookings.reduce((sum, b) => {
+  const COLLECTED_STATUSES = new Set([
+    'PAID',
+    'SUCCESS',
+    'Captured',
+    'CAPTURED',
+    'COMPLETED',
+    'COD_COLLECTED',
+    'COLLECTED',
+    'Settled',
+    'SETTLED',
+    'Paid',
+    'PAID ONLINE',
+  ]);
+  const COMPLETED_WORK_STATUSES = new Set([
+    BOOKING_STATES.COMPLETED,
+    BOOKING_STATES.WORK_FINISHED,
+    BOOKING_STATES.CUSTOMER_CONFIRMED,
+    BOOKING_STATES.PAYMENT_COMPLETED,
+    'Completed',
+    'COMPLETED',
+    'PAYMENT_SETTLED',
+    'Finished',
+    'Settled',
+  ]);
+
+  const getAmt = b =>
+    Number(b.codConfirmedAmount || b.priceNum) ||
+    (typeof b.price === 'string' ? parseFloat(b.price.replace(/[^0-9.]/g, '')) : 0) ||
+    0;
+
+  const isCod = b =>
+    !b.paymentMethod ||
+    /cash|cod/i.test(String(b.paymentMethod)) ||
+    /cash|cod/i.test(String(b.paymentStatus || ''));
+
+  const paidPayments = payments.filter(p => COLLECTED_STATUSES.has(p.status));
+  const paidBookingIds = new Set(paidPayments.map(p => String(p.bookingId)));
+
+  // Only bookings that are actually collected/paid (never uncollected COD!)
+  const collectedBookingsWithoutPaymentDoc = allBookings.filter(b => {
     const bId = String(b.customId || b.id || b._id);
-    if (paidBookingIds.has(bId)) return sum;
-    const amt = Number(b.priceNum) || (typeof b.price === 'string' ? parseFloat(b.price.replace(/[^0-9.]/g, '')) : 0) || 0;
-    return sum + amt;
-  }, 0);
-  const paymentRevenue = payments.filter(p => ['PAID', 'SUCCESS', 'Captured', 'COMPLETED'].includes(p.status)).reduce((sum, p) => sum + (p.amount || 0), 0);
+    if (paidBookingIds.has(bId)) return false;
+    if (isCod(b)) {
+      return Boolean(b.codCollectedAt) || ['COD_COLLECTED', 'COLLECTED', 'PAID', 'Settled', 'SETTLED'].includes(b.paymentStatus);
+    }
+    return COMPLETED_WORK_STATUSES.has(b.status) || COLLECTED_STATUSES.has(b.paymentStatus);
+  });
+
+  const paymentRevenue = paidPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+  const bookingRevenue = collectedBookingsWithoutPaymentDoc.reduce((sum, b) => sum + getAmt(b), 0);
   const totalRevenue = paymentRevenue + bookingRevenue;
   const platformCommission = Math.round(totalRevenue * 0.2);
   const workerEarnings = totalRevenue - platformCommission;
 
-  // Synthesize payment list combining Payment records with settled Booking payments so transactions list accurately reflects business operations
-  const bookingTransactions = completedBookings
-    .filter(b => !paidBookingIds.has(String(b.customId || b.id || b._id)))
-    .map(b => ({
-      _id: b._id,
-      customId: `PAY-${b.customId || b.id}`,
-      bookingId: b.customId || b.id,
-      customerId: b.customerId,
-      customerName: b.customerName,
-      amount: Number(b.priceNum) || (typeof b.price === 'string' ? parseFloat(b.price.replace(/[^0-9.]/g, '')) : 0) || 0,
-      currency: 'INR',
-      status: 'PAID',
-      method: b.paymentMethod || 'CASH_ON_DELIVERY',
-      provider: (b.paymentMethod?.includes('Cash') || b.paymentMethod === 'CASH_ON_DELIVERY') ? 'Cash on Delivery' : 'Historical Online Gateway',
-      createdAt: b.createdAt,
-    }));
+  // COD Reconciliation & Partner-Wise Collection
+  let codCollected = 0;
+  let codOutstanding = 0;
+  let pendingCashCollectionCount = 0;
+  let totalCompletedBookings = 0;
+  let approvedExtrasTotal = 0;
+  const partnerCodMap = {};
+  const codRecords = [];
 
-  const allTransactions = [...payments, ...bookingTransactions].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  for (const b of allBookings) {
+    const bId = String(b.customId || b.id || b._id);
+    const isCompletedWork = COMPLETED_WORK_STATUSES.has(b.status);
+    if (isCompletedWork) {
+      totalCompletedBookings += 1;
+      approvedExtrasTotal += Number(b.approvedExtraAmount || 0);
+    }
+
+    if (!isCod(b) || b.status === BOOKING_STATES.CANCELLED || b.status === 'Cancelled') continue;
+
+    const amt = getAmt(b);
+    const isCollected =
+      Boolean(b.codCollectedAt) ||
+      ['COD_COLLECTED', 'COLLECTED', 'PAID', 'Settled', 'SETTLED'].includes(b.paymentStatus) ||
+      paidBookingIds.has(bId);
+
+    const pId = String(b.codCollectedBy || b.providerId || 'UNASSIGNED');
+    const pName = b.providerName || 'Unassigned Partner';
+    if (!partnerCodMap[pId]) {
+      partnerCodMap[pId] = {
+        partnerId: pId,
+        partnerName: pName,
+        collectedAmount: 0,
+        pendingAmount: 0,
+        collectedCount: 0,
+        pendingCount: 0,
+        lastCollectedAt: null,
+      };
+    }
+
+    if (isCollected) {
+      codCollected += amt;
+      partnerCodMap[pId].collectedAmount += amt;
+      partnerCodMap[pId].collectedCount += 1;
+      if (b.codCollectedAt && (!partnerCodMap[pId].lastCollectedAt || new Date(b.codCollectedAt) > new Date(partnerCodMap[pId].lastCollectedAt))) {
+        partnerCodMap[pId].lastCollectedAt = b.codCollectedAt;
+      }
+      codRecords.push({
+        bookingId: bId,
+        customerName: b.customerName,
+        partnerId: pId,
+        partnerName: pName,
+        amount: amt,
+        status: 'COD_COLLECTED',
+        workStatus: b.status,
+        collectedAt: b.codCollectedAt || b.updatedAt,
+      });
+    } else if (isCompletedWork || !['Cancelled', 'CANCELLED'].includes(b.status)) {
+      codOutstanding += amt;
+      if (isCompletedWork) pendingCashCollectionCount += 1;
+      partnerCodMap[pId].pendingAmount += amt;
+      partnerCodMap[pId].pendingCount += 1;
+      codRecords.push({
+        bookingId: bId,
+        customerName: b.customerName,
+        partnerId: pId,
+        partnerName: pName,
+        amount: amt,
+        status: isCompletedWork ? 'CASH_COLLECTION_PENDING' : 'COD_DUE',
+        workStatus: b.status,
+        collectedAt: null,
+      });
+    }
+  }
+
+  const bookingTransactions = collectedBookingsWithoutPaymentDoc.map(b => ({
+    _id: b._id,
+    customId: `PAY-${b.customId || b.id}`,
+    bookingId: b.customId || b.id,
+    customerId: b.customerId,
+    customerName: b.customerName,
+    amount: getAmt(b),
+    currency: 'INR',
+    status: isCod(b) ? 'COD_COLLECTED' : 'PAID',
+    method: b.paymentMethod || 'Online / UPI',
+    provider: isCod(b) ? 'Cash on Delivery' : 'Razorpay Gateway',
+    collectedBy: b.codCollectedBy || b.providerId || null,
+    collectedAt: b.codCollectedAt || b.finishedAt || b.updatedAt,
+    createdAt: b.createdAt,
+  }));
+
+  const allTransactions = [...payments, ...bookingTransactions].sort(
+    (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+  );
 
   return res.json({
     summary: {
@@ -13123,9 +14316,16 @@ app.get('/api/admin/financials', authRequired, requireRoles('admin'), async (req
       totalRevenueNum: totalRevenue,
       platformCommission: `₹${platformCommission.toLocaleString('en-IN')}`,
       workerEarnings: `₹${workerEarnings.toLocaleString('en-IN')}`,
+      codCollected,
+      codOutstanding,
+      pendingCashCollectionCount,
+      totalCompletedBookings,
+      approvedExtrasTotal,
       transactionsCount: allTransactions.length,
       refundsCount: payments.filter(p => p.status === 'REFUNDED').length,
     },
+    partnerWiseCod: Object.values(partnerCodMap),
+    codRecords,
     payments: allTransactions,
     refunds: payments.filter(p => p.status === 'REFUNDED'),
   });
@@ -13204,15 +14404,56 @@ app.post('/api/admin/financials/refund', authRequired, requireRoles('admin'), as
     });
   }
 
+  let rzpRefundResult = null;
+  // If this payment was captured via Razorpay, call the official Razorpay Refund API
+  if (lockedPayment && (lockedPayment.razorpayPaymentId || (lockedPayment.paymentId && lockedPayment.paymentId.startsWith('pay_')))) {
+    if (razorpayService.isConfigured()) {
+      try {
+        rzpRefundResult = await razorpayService.refundPayment({
+          paymentId: lockedPayment.razorpayPaymentId || lockedPayment.paymentId,
+          amount: refundAmt,
+          notes: {
+            reason: reason || 'Admin processed refund',
+            adminId: req.auth.sub,
+            bookingId: lockedPayment.bookingId,
+          },
+        });
+      } catch (rzpErr) {
+        console.error('[REFUND] Admin Razorpay refund API error:', rzpErr.message);
+        // Rollback lock and record manual review requirement
+        lockedPayment.status = (lockedPayment.refundAmount || 0) > 0 ? 'PARTIALLY_REFUNDED' : 'PAID';
+        lockedPayment.refundStatus = 'MANUAL_REVIEW_REQUIRED';
+        lockedPayment.failureReason = `Provider refund error: ${rzpErr.message}`;
+        await lockedPayment.save();
+
+        await logFinancialAudit('ADMIN_REFUND_FAILED_MANUAL_REVIEW', lockedPayment.customId, req.auth.sub, 'admin', refundAmt, {
+          reason,
+          error: rzpErr.message,
+          manualReview: true,
+        });
+
+        return res.status(502).json({
+          error: `Razorpay refund API failed: ${rzpErr.message}. Logged for manual operational review.`,
+          code: 'RAZORPAY_REFUND_FAILED',
+        });
+      }
+    }
+  }
+
   const totalRefunded = (lockedPayment.refundAmount || 0) + refundAmt;
   const isFullyRefunded = totalRefunded >= lockedPayment.amount;
   const finalPaymentStatus = isFullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
-  const finalRefundStatus = isFullyRefunded ? 'REFUNDED' : 'PARTIAL';
+  const finalRefundStatus = rzpRefundResult
+    ? (rzpRefundResult.status === 'processed' ? (isFullyRefunded ? 'REFUNDED' : 'PARTIAL') : 'PROCESSING')
+    : (isFullyRefunded ? 'REFUNDED' : 'PARTIAL');
 
   lockedPayment.status = finalPaymentStatus;
   lockedPayment.refundAmount = totalRefunded;
   lockedPayment.refundReason = reason || 'Customer service dispute resolution';
   lockedPayment.refundedAt = new Date();
+  if (rzpRefundResult) {
+    lockedPayment.refundId = rzpRefundResult.refundId;
+  }
   lockedPayment.refundStatus = finalRefundStatus;
   await lockedPayment.save();
 
@@ -13254,6 +14495,7 @@ app.post('/api/admin/financials/refund', authRequired, requireRoles('admin'), as
     refundAmount: refundAmt,
     totalRefunded,
     remainingRefundable: Math.max(0, lockedPayment.amount - totalRefunded),
+    razorpayRefund: rzpRefundResult,
   });
 });
 
@@ -13294,18 +14536,28 @@ app.get('/api/admin/reviews', authRequired, requireRoles('admin'), async (req, r
   }
 
   const bookingsWithReviews = await Booking.find(query).sort({ updatedAt: -1 }).lean();
+  const bookingIds = bookingsWithReviews.map(b => b.customId || b._id.toString());
+  const reviewDocs = await Review.find({ booking: { $in: bookingIds }, isDeleted: { $ne: true } }).lean();
+  const reviewMap = new Map(reviewDocs.map(r => [r.booking, r]));
 
-  const reviews = bookingsWithReviews.map(b => ({
-    id: `REV-${(b.customId || b._id.toString()).replace('BK-', '')}`,
-    bookingId: b.customId || b._id.toString(),
-    customerName: b.customerName,
-    providerName: b.providerName,
-    service: b.service,
-    rating: b.rating,
-    review: b.review || 'No written comment.',
-    moderationStatus: b.moderationStatus || 'Approved',
-    createdAt: b.updatedAt ? b.updatedAt.toISOString() : new Date().toISOString(),
-  }));
+  const reviews = bookingsWithReviews.map(b => {
+    const bId = b.customId || b._id.toString();
+    const rDoc = reviewMap.get(bId);
+    return {
+      id: `REV-${bId.replace('BK-', '')}`,
+      bookingId: bId,
+      customerName: b.customerName,
+      providerName: b.providerName,
+      service: b.service,
+      rating: b.rating,
+      serviceQuality: rDoc?.serviceQuality || b.rating,
+      professionalBehaviour: rDoc?.professionalBehaviour || b.rating,
+      workQuality: rDoc?.workQuality || b.rating,
+      review: b.review || rDoc?.comment || 'No written comment.',
+      moderationStatus: b.moderationStatus || rDoc?.moderationStatus || 'Approved',
+      createdAt: rDoc?.createdAt ? new Date(rDoc.createdAt).toISOString() : (b.updatedAt ? b.updatedAt.toISOString() : new Date().toISOString()),
+    };
+  });
 
   return res.json({ reviews });
 });
@@ -13319,6 +14571,34 @@ app.patch('/api/admin/reviews/:id/moderate', authRequired, requireRoles('admin')
   booking.moderationStatus = moderationStatus || 'Approved';
   await booking.save();
 
+  await Review.updateOne(
+    { booking: booking.customId || booking.id },
+    { $set: { moderationStatus: booking.moderationStatus } }
+  ).catch(() => {});
+
+  if (booking.service) await recalculateServiceRating(booking.service);
+  if (Array.isArray(booking.cartItems)) {
+    for (const it of booking.cartItems) {
+      if (it.serviceId) await recalculateServiceRating(it.serviceId);
+    }
+  }
+
+  if (booking.providerId) {
+    const worker = await findUserByIdOrIdentifier(booking.providerId);
+    if (worker) {
+      const allApproved = await Booking.find({
+        providerId: booking.providerId,
+        rating: { $gte: 1, $lte: 5 },
+        status: { $in: ['Completed', 'COMPLETED', 'Finished', 'Settled', 'PAYMENT_SETTLED'] },
+        moderationStatus: { $nin: ['Rejected', 'rejected', 'Spam', 'spam'] },
+      }).select('rating').lean();
+      const count = allApproved.length;
+      worker.ratingAvg = count > 0 ? Number((allApproved.reduce((sum, b) => sum + b.rating, 0) / count).toFixed(2)) : null;
+      worker.ratingCount = count;
+      await worker.save();
+    }
+  }
+
   await logFinancialAudit('ADMIN_REVIEW_MODERATION', booking.customId, req.auth.sub, 'admin', 0, {
     moderationStatus: booking.moderationStatus,
     reason: reason || 'Admin content policy review',
@@ -13327,44 +14607,228 @@ app.patch('/api/admin/reviews/:id/moderate', authRequired, requireRoles('admin')
   return res.json({ success: true, moderationStatus: booking.moderationStatus });
 });
 
-// 10. Complaints & Dispute Center
-app.get('/api/admin/complaints', authRequired, requireRoles('admin'), async (req, res) => {
-  const { status } = req.query;
-  let query = {};
-  if (status && status !== 'all') {
-    query.status = new RegExp(`^${status}$`, 'i');
-  }
-
-  const complaints = await Complaint.find(query).sort({ createdAt: -1 }).lean();
-  return res.json({ complaints });
+// Admin manual sync/recalculation of all service ratings
+app.post('/api/admin/services/recalculate-ratings', authRequired, requireRoles('admin'), async (req, res) => {
+  const results = await recalculateAllServiceRatings();
+  return res.json({ success: true, count: results.length, results });
 });
 
-app.patch(['/api/admin/complaints/:id', '/api/complaints/:id'], authRequired, requireRoles('admin'), async (req, res) => {
-  const complaint = await Complaint.findOne({
-    $or: [{ customId: req.params.id }, { _id: /^[0-9a-fA-F]{24}$/.test(req.params.id) ? req.params.id : null }],
-  });
-  if (!complaint) return res.status(404).json({ error: 'Complaint not found.' });
+// 10. Complaints & Dispute Center
+app.get('/api/admin/complaints', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const { status, category, search } = req.query;
+    const allDocs = await Complaint.find({}).sort({ createdAt: -1 }).lean();
+    const counts = {
+      all: allDocs.length,
+      pending: 0,
+      SUBMITTED: 0,
+      UNDER_REVIEW: 0,
+      IN_PROGRESS: 0,
+      WAITING_FOR_CUSTOMER: 0,
+      RESOLVED: 0,
+      REJECTED: 0,
+      CLOSED: 0,
+    };
 
-  complaint.status = req.body.status || complaint.status;
-  if (req.body.notes) complaint.adminNotes = req.body.notes;
-  if (req.body.status === 'Resolved') {
-    complaint.resolvedAt = new Date();
-    complaint.resolvedBy = req.auth.sub;
+    const serializedAll = allDocs.map(doc => {
+      const s = complaintService.serializeComplaint(doc);
+      if (typeof counts[s.status] === 'number') counts[s.status] += 1;
+      if (complaintService.PENDING_COMPLAINT_STATUSES.includes(s.status)) counts.pending += 1;
+      return s;
+    });
+
+    const filtered = serializedAll.filter(c => {
+      if (status && status !== 'all' && status !== 'ALL') {
+        if (status === 'PENDING_ALL') {
+          if (!complaintService.PENDING_COMPLAINT_STATUSES.includes(c.status)) return false;
+        } else if (c.status !== complaintService.normalizeComplaintStatus(status)) {
+          return false;
+        }
+      }
+      if (category && category !== 'all' && category !== 'ALL') {
+        if (c.category.toLowerCase() !== String(category).trim().toLowerCase()) return false;
+      }
+      if (search && String(search).trim()) {
+        const q = String(search).trim().toLowerCase();
+        const match =
+          String(c.complaintId || '').toLowerCase().includes(q) ||
+          String(c.customerName || '').toLowerCase().includes(q) ||
+          String(c.customerId || '').toLowerCase().includes(q) ||
+          String(c.bookingId || '').toLowerCase().includes(q) ||
+          String(c.subject || '').toLowerCase().includes(q) ||
+          String(c.description || '').toLowerCase().includes(q);
+        if (!match) return false;
+      }
+      return true;
+    });
+
+    return res.json({ complaints: filtered, counts });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to retrieve complaints.' });
   }
-  await complaint.save();
+});
 
-  await logFinancialAudit('ADMIN_COMPLAINT_UPDATE', complaint.customId || complaint._id.toString(), req.auth.sub, 'admin', 0, {
-    status: complaint.status,
-    notes: req.body.notes,
-  });
+app.get('/api/admin/complaints/:id', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const doc = await Complaint.findOne({
+      $or: [
+        { complaintId: req.params.id },
+        { customId: req.params.id },
+        { _id: /^[0-9a-fA-F]{24}$/.test(req.params.id) ? req.params.id : null },
+      ],
+    }).lean();
+    if (!doc) return res.status(404).json({ error: 'Complaint not found.' });
 
-  return res.json({ success: true, complaint });
+    let booking = null;
+    if (doc.bookingId) {
+      booking = await Booking.findOne({
+        $or: [
+          { customId: doc.bookingId },
+          { _id: /^[0-9a-fA-F]{24}$/.test(doc.bookingId) ? doc.bookingId : null },
+        ],
+      })
+        .select('customId service category status scheduledDate scheduledSlot totalAmount providerName providerPhone address createdAt')
+        .lean();
+    }
+
+    return res.json({ complaint: complaintService.serializeComplaint(doc), booking });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to load complaint details.' });
+  }
+});
+
+async function handleAdminComplaintUpdate(req, res, forcedStatus = null) {
+  try {
+    const complaint = await Complaint.findOne({
+      $or: [
+        { complaintId: req.params.id },
+        { customId: req.params.id },
+        { _id: /^[0-9a-fA-F]{24}$/.test(req.params.id) ? req.params.id : null },
+      ],
+    });
+    if (!complaint) return res.status(404).json({ error: 'Complaint not found.' });
+
+    const prevStatus = complaintService.normalizeComplaintStatus(complaint.status);
+    const prevResponse = String(complaint.adminResponse || complaint.adminNotes || '').trim();
+
+    const rawNextStatus = forcedStatus || req.body?.status;
+    const nextStatus = rawNextStatus ? complaintService.normalizeComplaintStatus(rawNextStatus) : prevStatus;
+    if (!complaintService.CANONICAL_COMPLAINT_STATUSES.includes(nextStatus)) {
+      return res.status(400).json({ error: `Invalid complaint status: ${rawNextStatus}` });
+    }
+
+    const incomingResponse = req.body?.adminResponse !== undefined ? req.body.adminResponse : req.body?.notes;
+    const cleanResponse = incomingResponse !== undefined ? String(incomingResponse || '').trim() : prevResponse;
+    const assignToAdminId = req.body?.assignedAdminId;
+    const assignToAdminName = req.body?.assignedAdminName;
+
+    const statusChanged = nextStatus !== prevStatus;
+    const responseChanged = incomingResponse !== undefined && cleanResponse !== prevResponse && cleanResponse.length > 0;
+
+    complaint.status = nextStatus;
+    if (incomingResponse !== undefined) {
+      complaint.adminResponse = cleanResponse;
+      complaint.adminNotes = cleanResponse;
+    }
+
+    if (req.body?.assignToMe) {
+      complaint.assignedAdminId = String(req.auth.sub);
+      complaint.assignedAdminName = req.auth.name || 'Admin';
+      complaint.assignedTo = String(req.auth.sub);
+    } else if (assignToAdminId !== undefined) {
+      complaint.assignedAdminId = assignToAdminId || null;
+      complaint.assignedAdminName = assignToAdminName || null;
+      complaint.assignedTo = assignToAdminId || null;
+    }
+
+    if (['RESOLVED', 'CLOSED'].includes(nextStatus) && !complaint.resolvedAt) {
+      complaint.resolvedAt = new Date();
+      complaint.resolvedBy = req.auth.sub;
+    }
+
+    if (statusChanged || responseChanged) {
+      if (!Array.isArray(complaint.statusHistory)) complaint.statusHistory = [];
+      complaint.statusHistory.push({
+        status: nextStatus,
+        at: new Date(),
+        by: String(req.auth.sub),
+        byName: req.auth.name || 'Admin',
+        byRole: 'admin',
+        note: cleanResponse || `Status updated to ${nextStatus}`,
+      });
+    }
+
+    await complaint.save();
+    const serialized = complaintService.serializeComplaint(complaint);
+    const counts = await complaintService.getComplaintCountsFromDb();
+
+    await logFinancialAudit(
+      'ADMIN_COMPLAINT_UPDATE',
+      serialized.complaintId,
+      req.auth.sub,
+      'admin',
+      0,
+      { status: nextStatus, adminResponse: cleanResponse }
+    );
+
+    // Real-time WebSocket sync to Admin and Customer
+    broadcastToAdmins({ type: 'COMPLAINT_UPDATED', complaint: serialized, counts });
+    if (complaint.customerId) {
+      broadcastToRoom(`user_${complaint.customerId}`, { type: 'COMPLAINT_UPDATED', complaint: serialized });
+    }
+    if (complaint.customer) {
+      broadcastToRoom(`user_${String(complaint.customer)}`, { type: 'COMPLAINT_UPDATED', complaint: serialized });
+    }
+
+    // FCM + persistent notification to customer on status change or admin response (once per update)
+    if ((statusChanged || responseChanged) && complaint.customerId) {
+      const statusLabel = nextStatus.replace(/_/g, ' ');
+      const title =
+        nextStatus === 'RESOLVED'
+          ? 'Complaint Resolved'
+          : nextStatus === 'REJECTED'
+          ? 'Complaint Update: Rejected'
+          : responseChanged
+          ? 'New Response on Your Complaint'
+          : `Complaint Status: ${statusLabel}`;
+
+      const body = responseChanged
+        ? `${serialized.complaintId}: ${cleanResponse.slice(0, 120)}`
+        : `Your complaint ${serialized.complaintId} is now ${statusLabel}.`;
+
+      await createAndDispatchNotification({
+        recipientId: complaint.customerId,
+        eventId: `evt_complaint_upd_${serialized.complaintId}_${nextStatus}_${Date.now()}`,
+        type: 'COMPLAINT_UPDATED',
+        title,
+        body,
+        bookingId: serialized.bookingId || undefined,
+        data: {
+          complaintId: serialized.complaintId,
+          status: nextStatus,
+        },
+      });
+    }
+
+    return res.json({ success: true, complaint: serialized, counts });
+  } catch (err) {
+    console.error('[Admin Complaint Update Error]:', err);
+    return res.status(500).json({ error: 'Failed to update complaint.' });
+  }
+}
+
+app.patch(['/api/admin/complaints/:id', '/api/complaints/:id'], authRequired, requireRoles('admin'), async (req, res) => {
+  return handleAdminComplaintUpdate(req, res, null);
+});
+
+app.post('/api/admin/complaints/:id/resolve', authRequired, requireRoles('admin'), async (req, res) => {
+  return handleAdminComplaintUpdate(req, res, 'RESOLVED');
 });
 
 // 11. Admin Operational Notifications Feed
 app.get('/api/admin/notifications', authRequired, requireRoles('admin'), async (req, res) => {
   const pendingKycCount = await User.countDocuments({ role: 'worker', kycStatus: 'pending' });
-  const openComplaintsCount = await Complaint.countDocuments({ status: 'Open' });
+  const openComplaintsCount = await Complaint.countDocuments({ status: { $in: complaintService.ACTIVE_COMPLAINT_STATUS_VARIANTS } });
 
   const adminNotifications = [
     {
@@ -14189,131 +15653,6 @@ async function cleanLegacyCustomerAddresses() {
   }
 }
 
-// ── Dual-MongoDB Financial Management APIs (Partner & Admin) ─────────
-app.get('/api/partner/finance/summary', authRequired, requireRoles('worker'), async (req, res) => {
-  try {
-    const summary = await financeService.getPartnerFinancialSummary(req.auth.sub);
-    return res.json(summary);
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to load partner financial summary.', code: err.code });
-  }
-});
-
-app.get('/api/partner/finance/history', authRequired, requireRoles('worker'), async (req, res) => {
-  try {
-    const { page, limit, startDate, endDate } = req.query;
-    const history = await financeService.getPartnerFinancialHistory(req.auth.sub, { page, limit, startDate, endDate });
-    return res.json(history);
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to load partner financial history.', code: err.code });
-  }
-});
-
-app.post('/api/partner/finance/settlements', authRequired, requireRoles('worker'), financeRateLimiter, async (req, res) => {
-  try {
-    const { amount, paymentMethod, utrReference, paymentProofUrl, notes, idempotencyKey } = req.body;
-    const settlement = await financeService.submitPartnerSettlement(req.auth.sub, {
-      amount,
-      paymentMethod,
-      utrReference,
-      paymentProofUrl,
-      notes,
-      idempotencyKey,
-    });
-    return res.status(201).json({ success: true, settlement });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to submit settlement request.', code: err.code });
-  }
-});
-
-app.get('/api/admin/finance/overview', authRequired, requireRoles('admin'), async (req, res) => {
-  try {
-    const overview = await financeService.getAdminFinanceOverview();
-    return res.json({ ...overview, financeDb: getFinanceDbHealth() });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to load admin finance overview.', code: err.code });
-  }
-});
-
-app.get('/api/admin/finance/partners/:partnerId', authRequired, requireRoles('admin'), async (req, res) => {
-  try {
-    const details = await financeService.getAdminPartnerAccount(req.params.partnerId);
-    const partnerUser = await findUserByIdOrIdentifier(req.params.partnerId).catch(() => null);
-    return res.json({
-      ...details,
-      partnerProfile: partnerUser
-        ? { id: String(partnerUser._id), name: partnerUser.name, email: partnerUser.email, phone: partnerUser.phone, employeeId: partnerUser.employeeId }
-        : null,
-    });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to load partner financial account.', code: err.code });
-  }
-});
-
-app.post('/api/admin/finance/settlements/:settlementId/review', authRequired, requireRoles('admin'), financeRateLimiter, async (req, res) => {
-  try {
-    const { action, reason } = req.body;
-    const settlement = await financeService.reviewSettlement(req.params.settlementId, {
-      action,
-      adminId: req.auth.sub,
-      reason,
-    });
-    return res.json({ success: true, settlement });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to review settlement.', code: err.code });
-  }
-});
-
-app.post('/api/admin/finance/adjustments', authRequired, requireRoles('admin'), financeRateLimiter, async (req, res) => {
-  try {
-    const { partnerId, type, amount, reason, idempotencyKey } = req.body;
-    const adjustment = await financeService.createAdminAdjustment({
-      partnerId,
-      type,
-      amount,
-      reason,
-      adminId: req.auth.sub,
-      idempotencyKey,
-    });
-    return res.status(201).json({ success: true, adjustment });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to create financial adjustment.', code: err.code });
-  }
-});
-
-app.get('/api/admin/finance/commission', authRequired, requireRoles('admin'), async (req, res) => {
-  try {
-    const commission = await financeService.getActiveCommissionConfig();
-    return res.json({ commission });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to fetch commission config.', code: err.code });
-  }
-});
-
-app.post('/api/admin/finance/commission', authRequired, requireRoles('admin'), financeRateLimiter, async (req, res) => {
-  try {
-    const { ratePercent, effectiveFrom, reason } = req.body;
-    const commission = await financeService.setCommissionConfig({
-      ratePercent,
-      effectiveFrom,
-      adminId: req.auth.sub,
-      reason,
-    });
-    return res.status(201).json({ success: true, commission });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to update commission config.', code: err.code });
-  }
-});
-
-app.post('/api/admin/finance/reconcile', authRequired, requireRoles('admin'), financeRateLimiter, async (req, res) => {
-  try {
-    const result = await financeService.reconcileFinanceDatabase({ BookingModel: Booking, PaymentModel: Payment });
-    return res.json({ success: true, result, financeDb: getFinanceDbHealth() });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to reconcile finance database.', code: err.code });
-  }
-});
-
 // ── Server Startup with Persistent Database Initialization ───────────
 let serverInstance = null;
 
@@ -14322,8 +15661,6 @@ async function startServer() {
     assertProductionSafety();
     console.log('[HomeStepIn Backend] Initializing database connection...');
     await connectDb();
-    await connectFinanceDb().catch(err => console.error("[Finance MongoDB Startup Error]:", err.message));
-    setInterval(() => { financeService.processFinanceOutbox().catch(() => {}); }, 30000).unref();
     await User.init().catch(err => console.warn('[User Index Init Warning]:', err.message));
     await bootstrapDefaultTrichyArea().catch(err => console.warn('[ServiceArea Bootstrap Warning]:', err.message));
     await User.updateMany(
@@ -14340,7 +15677,6 @@ async function startServer() {
     ).catch(err => console.warn('[ChatLock Backfill Warning]:', err));
     await cleanLegacyCustomerAddresses().catch(err => console.warn('[Clean Addresses Warning]:', err));
 
-    fcmService.initFcmApp();
     const resendStatus = resendService.validateResendConfig();
     if (resendStatus.configured) {
       console.log(`[Resend Service] Customer Email OTP delivery initialized (Sender: ${resendStatus.senderEmail})`);
@@ -14374,7 +15710,6 @@ async function handleGracefulShutdown(signal) {
   console.log(`[HomeStepIn Server] Received ${signal}. Starting graceful shutdown...`);
   try {
     if (serverInstance) serverInstance.close();
-    await disconnectFinanceDb();
     await disconnectDb();
     console.log('[HomeStepIn Server] Database disconnected cleanly. Exiting.');
     process.exit(0);

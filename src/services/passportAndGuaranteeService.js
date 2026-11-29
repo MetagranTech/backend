@@ -4,6 +4,7 @@ const User = require('../models/User');
 const HomeServiceRecord = require('../models/HomeServiceRecord');
 const ServiceGuarantee = require('../models/ServiceGuarantee');
 const Notification = require('../models/Notification');
+const warrantyService = require('./warrantyService');
 
 /**
  * Calculates next recommended service schedule based on service category
@@ -71,39 +72,82 @@ async function createOrUpdatePassportAndGuarantee(booking) {
     );
   }
 
-  // 1. Calculate 7-Day Guarantee Dates from ACTUAL completion timestamp
-  const startDate = new Date(completionDate);
-  const endDate = new Date(startDate.getTime() + 7 * 24 * 60 * 60 * 1000);
-  const isPastExpiry = Date.now() > endDate.getTime();
-  const guaranteeStatus = booking.isGuaranteeRevisit ? 'RESOLVED' : (isPastExpiry ? 'EXPIRED' : 'ACTIVE');
-  const guaranteeId = `GRT-${bookingId.replace(/^BK-/, '')}`;
+  // 1. Resolve Guarantee Dates & Duration (preserving any existing historical guarantee)
+  const existingGuarantee = !booking.isGuaranteeRevisit
+    ? await ServiceGuarantee.findOne({ originalBookingId: bookingId }).lean()
+    : null;
 
-  // 2. Upsert ServiceGuarantee
-  let guaranteeDoc = null;
-  if (!booking.isGuaranteeRevisit) {
-    guaranteeDoc = await ServiceGuarantee.findOneAndUpdate(
-      { originalBookingId: bookingId },
-      {
-        guaranteeId,
-        customerId,
-        customerName: booking.customerName || 'Customer',
-        customerPhone: booking.customerPhone || '',
-        originalBookingId: bookingId,
-        originalBooking: booking._id,
-        workerId: workerId || 'UNASSIGNED',
-        workerName: booking.providerName || 'HomeStepIn Professional',
-        workerPhone: booking.providerPhone || '',
-        service: booking.service,
-        category: booking.category,
-        address: booking.address,
-        completionDate,
-        startDate,
-        endDate,
-        warrantyDays: 7,
-        status: guaranteeStatus,
-      },
-      { upsert: true, returnDocument: 'after' }
-    );
+  let warrantyEnabled = true;
+  let warrantyDays = 0;
+  let startDate = new Date(completionDate);
+  let endDate = startDate;
+  let guaranteeDoc = existingGuarantee;
+
+  if (existingGuarantee) {
+    warrantyDays = Number(existingGuarantee.warrantyDays || 0);
+    warrantyEnabled = warrantyDays > 0;
+    startDate = new Date(existingGuarantee.startDate || completionDate);
+    endDate = new Date(existingGuarantee.endDate || completionDate);
+  } else {
+    if (typeof booking.warrantyDays === 'number') {
+      warrantyDays = Math.max(0, Math.round(booking.warrantyDays));
+      warrantyEnabled = booking.warrantyEnabled !== false && warrantyDays > 0;
+    } else {
+      const policy = await warrantyService.resolveApplicableWarrantyPolicy(
+        booking.service,
+        booking.category,
+        booking.createdAt || completionDate
+      );
+      warrantyEnabled = Boolean(policy.enabled && policy.warrantyDays > 0);
+      warrantyDays = policy.warrantyDays;
+    }
+
+    endDate = new Date(startDate.getTime() + warrantyDays * 24 * 60 * 60 * 1000);
+    const isPastExpiry = Date.now() > endDate.getTime();
+    const guaranteeStatus = booking.isGuaranteeRevisit ? 'RESOLVED' : (isPastExpiry ? 'EXPIRED' : 'ACTIVE');
+    const guaranteeId = `GRT-${bookingId.replace(/^BK-/, '')}`;
+
+    // 2. Create ServiceGuarantee only if warranty is enabled (> 0 days)
+    if (!booking.isGuaranteeRevisit && warrantyEnabled && warrantyDays > 0) {
+      guaranteeDoc = await ServiceGuarantee.findOneAndUpdate(
+        { originalBookingId: bookingId },
+        {
+          $setOnInsert: {
+            guaranteeId,
+            customerId,
+            customerName: booking.customerName || 'Customer',
+            customerPhone: booking.customerPhone || '',
+            originalBookingId: bookingId,
+            originalBooking: booking._id,
+            workerId: workerId || 'UNASSIGNED',
+            workerName: booking.providerName || 'HomeStepIn Professional',
+            workerPhone: booking.providerPhone || '',
+            service: booking.service,
+            category: booking.category,
+            address: booking.address,
+            completionDate,
+            startDate,
+            endDate,
+            warrantyDays,
+            status: guaranteeStatus,
+          },
+        },
+        { upsert: true, returnDocument: 'after' }
+      );
+    }
+
+    if (booking._id) {
+      await Booking.updateOne(
+        { _id: booking._id, warrantyEndDate: null },
+        {
+          $set: {
+            warrantyEnabled,
+            warrantyDays,
+            warrantyEndDate: warrantyEnabled ? endDate : null,
+          },
+        }
+      ).catch(() => {});
+    }
   }
 
   // 3. Compute maintenance recommendation

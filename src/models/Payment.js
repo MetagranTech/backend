@@ -14,6 +14,8 @@ const paymentSchema = new mongoose.Schema(
       enum: [
         'CREATED',
         'PENDING',
+        'COD_DUE',
+        'COLLECTED',
         'AUTHORIZED',
         'COD_COLLECTED',
         'PAID',

@@ -225,30 +225,55 @@ async function sendToUser(userId, { title, body, data = {}, sound = 'default' },
   }
 
   const eventType = String(data?.type || 'NOTIFICATION');
-  const isChatMessage = eventType.toUpperCase() === 'CHAT_MESSAGE';
-  const isIncomingCall = eventType.toUpperCase() === 'INCOMING_CALL';
-  const channelId = isChatMessage ? 'homestepin_messages_v2' : 'homestepin_jobs_v2';
-  const correlationId = String(data?.eventId || data?.notificationId || `fcm_${Date.now()}`);
+  const upperEventType = eventType.toUpperCase();
+  const isChatMessage = upperEventType === 'CHAT_MESSAGE';
+  const isIncomingCall = upperEventType === 'INCOMING_CALL';
+  const isCallDismiss = upperEventType === 'CALL_DISMISS';
+  const isCallDataOnly = isIncomingCall || isCallDismiss;
+  const channelId = isCallDataOnly
+    ? 'homestepin_calls_v2'
+    : (isChatMessage ? 'homestepin_messages_v2' : 'homestepin_jobs_v2');
+  const correlationId = String(data?.eventId || data?.notificationId || data?.callSessionId || `fcm_${Date.now()}`);
 
-  const messagePayload = {
-    tokens,
-    notification: {
-      title: String(title || 'HomeStepIn'),
-      body: String(body || ''),
-    },
-    data: stringifyDataValues({
-      ...data,
-      correlationId,
-      appType: appType === 'worker' ? 'partner' : appType,
-    }),
-    android: {
-      priority: isIncomingCall || data?.priority === 'CRITICAL' ? 'high' : 'high',
-      notification: {
-        channelId,
-        sound: sound === null ? undefined : (isChatMessage ? 'homestepin_message' : 'homestepin_notification'),
+  const messagePayload = isCallDataOnly
+    ? {
+      tokens,
+      data: stringifyDataValues({
+        ...data,
+        type: upperEventType,
+        callId: data?.callId || data?.callSessionId || '',
+        callType: data?.callType || 'VOICE',
+        title: String(title || 'HomeStepIn'),
+        body: String(body || ''),
+        createdAt: data?.createdAt || new Date().toISOString(),
+        correlationId,
+        appType: appType === 'worker' ? 'partner' : appType,
+      }),
+      android: {
+        priority: 'high',
+        ttl: 40000,
       },
-    },
-  };
+    }
+    : {
+      tokens,
+      notification: {
+        title: String(title || 'HomeStepIn'),
+        body: String(body || ''),
+      },
+      data: stringifyDataValues({
+        ...data,
+        correlationId,
+        appType: appType === 'worker' ? 'partner' : appType,
+      }),
+      android: {
+        priority: data?.priority === 'CRITICAL' ? 'high' : 'high',
+        notification: {
+          icon: 'ic_notification',
+          channelId,
+          sound: sound === null ? undefined : (isChatMessage ? 'homestepin_message' : 'homestepin_notification'),
+        },
+      },
+    };
 
   try {
     let response;

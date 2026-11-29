@@ -624,7 +624,7 @@ async function getWorkerReport(startDate, endDate) {
         phone: b.providerPhone || '—',
         services: [b.service],
         online: false,
-        ratingAvg: 4.8,
+        ratingAvg: null,
         assignments: 0,
         completedJobs: 0,
         cancellations: 0,
