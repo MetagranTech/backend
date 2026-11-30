@@ -28,6 +28,14 @@ const Message = require('./src/models/Message');
 const Notification = require('./src/models/Notification');
 const NotificationOutbox = require('./src/models/NotificationOutbox');
 const CallSession = require('./src/models/CallSession');
+const {
+  CALL_STATES,
+  ACTIVE_CALL_STATES,
+  RINGING_CALL_STATES,
+  TERMINAL_CALL_STATES,
+  isTerminalCallState,
+  transitionCallSession,
+} = require('./src/callStateMachine');
 const Payment = require('./src/models/Payment');
 const Review = require('./src/models/Review');
 const Complaint = require('./src/models/Complaint');
@@ -1049,11 +1057,17 @@ function setupWebSocketServer(httpServer) {
             }
           ).catch(() => {});
 
+          const callerUserDoc = await findUserByIdOrIdentifier(user.sub).catch(() => null);
+          const resolvedCallerName =
+            user.name ||
+            callerUserDoc?.name ||
+            (isCustomer ? (booking.customerName || 'Customer') : (booking.providerName || 'HomeStepIn Partner'));
+
           const callSession = await CallSession.create({
             callSessionId: `CALL-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
             bookingId: booking.customId || booking.id,
             callerId: user.sub,
-            callerName: user.name,
+            callerName: resolvedCallerName,
             callerRole: user.role,
             receiverId,
             receiverName,
@@ -1063,7 +1077,8 @@ function setupWebSocketServer(httpServer) {
             maskedLine: true,
           });
 
-          console.log(`[CALL_SIGNALING] callId=${callSession.callSessionId} action=initiate caller=${user.sub} receiver=${receiverId} bookingId=${booking.customId || booking.id}`);
+          console.log(`[CALL_STATE] ts=${new Date().toISOString()} callId=${callSession.callSessionId} event=CALL_CREATED caller=${user.sub} receiver=${receiverId} bookingId=${booking.customId || booking.id}`);
+          console.log(`[CALL_STATE] ts=${new Date().toISOString()} callId=${callSession.callSessionId} event=CALL_RINGING prevState=CALL_INITIATED nextState=CALL_RINGING`);
 
           // Timeout if unanswered after 35s (atomic: never overwrites an answered/connected call)
           setTimeout(async () => {
@@ -1140,29 +1155,22 @@ function setupWebSocketServer(httpServer) {
           // Enqueue exactly ONE durable high-priority push notification for receiver device wakeup
           // Strictly avoid sending incoming-call notification to caller
           if (receiverId && String(receiverId) !== String(user.sub) && String(receiverId) !== String(user.id) && String(receiverId) !== String(user.customId)) {
-            sendIncomingCallPush({
-              receiverId,
-              receiverRole: isCustomer ? 'worker' : 'customer',
-              callSessionId: callSession.callSessionId,
-              bookingId: booking.customId || booking.id,
-              callerId: user.sub,
-              callerName: user.name,
-              callerRole: user.role,
-            });
             try {
               createAndDispatchNotification({
                 recipientId: receiverId,
                 eventId: `call_init_${callSession.callSessionId}`,
                 type: 'INCOMING_CALL',
                 priority: 'CRITICAL',
-                title: `Incoming call from ${user.name || 'HomeStepIn'}`,
+                title: `Incoming call from ${resolvedCallerName}`,
                 body: `Calling regarding Booking #${booking.customId || booking.id}`,
                 bookingId: booking.customId || booking.id,
                 metadata: {
                   callSessionId: callSession.callSessionId,
                   callerId: user.sub,
-                  callerName: user.name || 'HomeStepIn',
+                  callerName: resolvedCallerName,
                   callerRole: user.role,
+                  receiverId: String(receiverId),
+                  receiverRole: isCustomer ? 'worker' : 'customer',
                   bookingId: booking.customId || booking.id,
                   type: 'INCOMING_CALL',
                 },
@@ -1191,7 +1199,7 @@ function setupWebSocketServer(httpServer) {
           const session = await CallSession.findOne({ callSessionId: data.callSessionId });
           if (!session) return;
           // Idempotency: if already connected or terminated, do not re-broadcast
-          if (session.status === 'CALL_CONNECTED' || session.status === 'CALL_ENDED' || session.status === 'CALL_REJECTED') {
+          if (session.status === CALL_STATES.CALL_CONNECTED || isTerminalCallState(session.status)) {
             return;
           }
 
@@ -1224,20 +1232,14 @@ function setupWebSocketServer(httpServer) {
             }
 
             const prevState = session.status;
-            const acceptedSession = await CallSession.findOneAndUpdate(
-              {
-                callSessionId: session.callSessionId,
-                status: { $in: ['CALL_INITIATED', 'CALL_RINGING'] },
-              },
-              {
-                $set: {
-                  status: 'CALL_CONNECTED',
-                  connectedAt: new Date(),
-                },
-              },
-              { returnDocument: 'after' }
+            const { transitioned, session: acceptedSession } = await transitionCallSession(
+              CallSession,
+              session.callSessionId,
+              CALL_STATES.CALL_CONNECTED,
+              { answeredAt: new Date(), connectedAt: new Date() },
+              RINGING_CALL_STATES
             );
-            if (!acceptedSession) {
+            if (!transitioned || !acceptedSession) {
               return;
             }
             console.log(`[CALL_STATE] callId=${acceptedSession.callSessionId} event=ws_call_accept prevState=${prevState} nextState=CALL_CONNECTED reason=receiver_answered user=${user.sub}`);
@@ -1400,7 +1402,7 @@ function setupWebSocketServer(httpServer) {
           const session = await CallSession.findOne({ callSessionId: data.callSessionId });
           if (!session) return;
           // Idempotency: ignore duplicate call_end or call_reject if already terminated
-          if (session.status === 'CALL_ENDED' || session.status === 'CALL_REJECTED') {
+          if (isTerminalCallState(session.status)) {
             return;
           }
           const myIds = [user.sub, user.id, user.customId, user._id ? user._id.toString() : null].filter(Boolean).map(String);
@@ -1409,19 +1411,42 @@ function setupWebSocketServer(httpServer) {
           if (session && isParticipant) {
             const endedAt = new Date();
             const duration = session.connectedAt ? Math.max(0, Math.round((endedAt - new Date(session.connectedAt)) / 1000)) : 0;
-            session.status = data.type === 'call_reject' ? 'CALL_REJECTED' : 'CALL_ENDED';
-            session.endedAt = endedAt;
-            session.durationSeconds = duration;
-            session.endReason = data.reason || (data.type === 'call_reject' ? 'declined' : 'normal');
-            await session.save();
+            const targetStatus = data.type === 'call_reject' && !session.connectedAt ? CALL_STATES.CALL_REJECTED : CALL_STATES.CALL_ENDED;
+            const endReason = data.reason || (data.type === 'call_reject' ? 'declined' : 'normal');
+            const { transitioned, session: endedSession } = await transitionCallSession(
+              CallSession,
+              session.callSessionId,
+              targetStatus,
+              {
+                endedAt,
+                durationSeconds: duration,
+                endReason,
+              },
+              ACTIVE_CALL_STATES
+            );
+            if (!transitioned || !endedSession) {
+              return;
+            }
+
+            NotificationOutbox.updateMany(
+              {
+                channel: 'PUSH',
+                $or: [
+                  { 'payload.metadata.callSessionId': endedSession.callSessionId },
+                  { notificationId: `call_init_${endedSession.callSessionId}` }
+                ],
+                status: { $in: ['PENDING', 'PROCESSING', 'FAILED'] },
+              },
+              { $set: { status: 'DEAD_LETTER', lastError: `Call already ${endedSession.status}`, nextRetryAt: null } }
+            ).catch(() => {});
 
             const endPayload = {
               type: 'call_ended',
-              callSessionId: session.callSessionId,
-              bookingId: session.bookingId,
-              status: session.status,
+              callSessionId: endedSession.callSessionId,
+              bookingId: endedSession.bookingId,
+              status: endedSession.status,
               durationSeconds: duration,
-              reason: session.endReason,
+              reason: endedSession.endReason,
             };
 
             broadcastToRoom(session.bookingId, endPayload);
@@ -1770,10 +1795,18 @@ async function createAndDispatchNotification({
       metadata: enrichedMetadata,
       sound: isAppSoundsEnabled ? 'homestepin_notification.wav' : null,
       android: {
-        channelId: isAppSoundsEnabled
-          ? (type === 'CHAT_MESSAGE' ? 'homestepin_messages_v2' : 'homestepin_jobs_v3')
-          : (type === 'CHAT_MESSAGE' ? 'homestepin_messages_silent' : 'homestepin_jobs_silent'),
-        sound: isAppSoundsEnabled ? (type === 'CHAT_MESSAGE' ? 'homestepin_message' : 'homestepin_notification') : null,
+        channelId:
+          type === 'INCOMING_CALL'
+            ? 'homestepin_calls_v3'
+            : isAppSoundsEnabled
+              ? (type === 'CHAT_MESSAGE' ? 'homestepin_messages_v2' : 'homestepin_jobs_v3')
+              : (type === 'CHAT_MESSAGE' ? 'homestepin_messages_silent' : 'homestepin_jobs_silent'),
+        sound:
+          type === 'INCOMING_CALL'
+            ? 'homestepin_incoming_call'
+            : isAppSoundsEnabled
+              ? (type === 'CHAT_MESSAGE' ? 'homestepin_message' : 'homestepin_notification')
+              : null,
       },
       apns: {
         payload: {
@@ -10735,10 +10768,21 @@ function resolveWebRtcIceServers(user) {
 
 // 3. Initiate In-App Call
 app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequired, async (req, res) => {
+  try {
   const booking = await findBookingById(req.params.id);
   if (!booking) return res.status(404).json({ error: 'Booking not found.' });
 
-  const authUserIds = [req.auth.sub, req.auth.id, req.auth.customId, req.auth._id].filter(Boolean).map(String);
+  const callerUserDoc = await findUserByIdOrIdentifier(req.auth.sub).catch(() => null);
+  const authUserIds = [
+    req.auth.sub,
+    req.auth.id,
+    req.auth.customId,
+    req.auth._id,
+    callerUserDoc?._id ? String(callerUserDoc._id) : null,
+    callerUserDoc?.customId ? String(callerUserDoc.customId) : null,
+    callerUserDoc?.employeeId ? String(callerUserDoc.employeeId) : null,
+  ].filter(Boolean).map(String);
+
   const isCustomer = authUserIds.includes(String(booking.customerId)) ||
                      (booking.customer && authUserIds.includes(String(booking.customer)));
   const isWorker = authUserIds.includes(String(booking.providerId)) ||
@@ -10770,6 +10814,14 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
   const receiverName = isCustomer
     ? (booking.providerName || 'Partner')
     : (booking.customerName || 'Customer');
+  const resolvedCallerName =
+    req.auth.name ||
+    callerUserDoc?.name ||
+    (isCustomer ? (booking.customerName || 'Customer') : (booking.providerName || 'HomeStepIn Partner'));
+
+  if (!receiverId) {
+    return res.status(400).json({ error: 'Call recipient could not be resolved for this booking.' });
+  }
 
   // Supersede any stale ringing/active call sessions on this booking
   await CallSession.updateMany(
@@ -10790,7 +10842,7 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
     callSessionId: `CALL-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
     bookingId: booking.customId || booking.id,
     callerId: req.auth.sub,
-    callerName: req.auth.name,
+    callerName: resolvedCallerName,
     callerRole: req.auth.role,
     receiverId,
     receiverName,
@@ -10800,7 +10852,8 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
     maskedLine: true,
   });
 
-  console.log(`[CALL_STATE] callId=${callSession.callSessionId} event=rest_initiate prevState=NONE nextState=CALL_RINGING reason=caller_initiated bookingId=${booking.customId || booking.id}`);
+  console.log(`[CALL_STATE] ts=${new Date().toISOString()} callId=${callSession.callSessionId} event=CALL_CREATED prevState=NONE nextState=CALL_INITIATED caller=${req.auth.sub} receiver=${receiverId} bookingId=${booking.customId || booking.id}`);
+  console.log(`[CALL_STATE] ts=${new Date().toISOString()} callId=${callSession.callSessionId} event=CALL_RINGING prevState=CALL_INITIATED nextState=CALL_RINGING reason=caller_initiated`);
 
   const activeIceServers = resolveWebRtcIceServers(req.auth);
 
@@ -10810,7 +10863,7 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
       callSessionId: callSession.callSessionId,
       bookingId: booking.customId || booking.id,
       callerId: req.auth.sub,
-      callerName: req.auth.name,
+      callerName: resolvedCallerName,
       callerRole: req.auth.role,
       receiverId,
       receiverName,
@@ -10822,15 +10875,25 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
 
   broadcastToUsers([receiverId, receiverAltId].filter(Boolean), incomingPayload);
 
-  sendIncomingCallPush({
-    receiverId,
-    receiverRole: callSession.receiverRole,
-    callSessionId: callSession.callSessionId,
+  createAndDispatchNotification({
+    recipientId: receiverId,
+    eventId: `call_init_${callSession.callSessionId}`,
+    type: 'INCOMING_CALL',
+    priority: 'CRITICAL',
+    title: `Incoming call from ${resolvedCallerName}`,
+    body: `Calling regarding Booking #${booking.customId || booking.id}`,
     bookingId: booking.customId || booking.id,
-    callerId: req.auth.sub,
-    callerName: req.auth.name,
-    callerRole: req.auth.role,
-  });
+    metadata: {
+      callSessionId: callSession.callSessionId,
+      callerId: req.auth.sub,
+      callerName: resolvedCallerName,
+      callerRole: req.auth.role,
+      receiverId: String(receiverId),
+      receiverRole: callSession.receiverRole,
+      bookingId: booking.customId || booking.id,
+      type: 'INCOMING_CALL',
+    },
+  }).catch(err => console.warn('[REST Call Push] Dispatch warning:', err.message));
 
   // Guarded 35s ring timeout (atomic: never terminates an answered/connected call)
   setTimeout(async () => {
@@ -10851,7 +10914,7 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
         { returnDocument: 'after' }
       );
       if (timedOutSession) {
-        console.log(`[CALL_STATE] callId=${timedOutSession.callSessionId} event=rest_ring_timeout prevState=CALL_RINGING nextState=MISSED reason=unanswered_35s`);
+        console.log(`[CALL_STATE] ts=${new Date().toISOString()} callId=${timedOutSession.callSessionId} event=CALL_ENDED prevState=CALL_RINGING nextState=MISSED reason=unanswered_35s`);
         const missedPayload = {
           type: 'call_ended',
           callSessionId: timedOutSession.callSessionId,
@@ -10884,10 +10947,16 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
       maskedNumber: callSession.maskedNumber,
       caller: callSession.callerName,
       callee: callSession.receiverName,
+      calleeName: callSession.receiverName,
+      calleeRole: callSession.receiverRole,
       status: callSession.status,
       iceServers: activeIceServers,
     },
   });
+  } catch (err) {
+    console.error('[Call Initiate Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to initiate call.', code: 'CALL_INITIATE_ERROR' });
+  }
 });
 
 const CALL_RING_TIMEOUT_MS = Math.max(10000, Number(process.env.CALL_RING_TIMEOUT_MS || 35000));
@@ -10938,6 +11007,7 @@ function sendCallDismissPush(receiverId, receiverRole, callSessionId, bookingId,
       body: '',
       data: {
         type: 'CALL_DISMISS',
+        silent: true,
         eventId: `call_dismiss_${callSessionId}_${reason}`,
         callSessionId: String(callSessionId),
         callId: String(callSessionId),
@@ -10974,7 +11044,7 @@ app.post('/api/bookings/:id/call/:callSessionId/accept', authRequired, async (re
   }
 
   const prevState = session.status;
-  if (['CALL_ENDED', 'CALL_REJECTED', 'MISSED'].includes(prevState)) {
+  if (isTerminalCallState(prevState)) {
     return res.status(409).json({
       error: `Cannot accept call in terminal state: ${prevState}`,
       code: 'CALL_ALREADY_TERMINATED',
@@ -10982,22 +11052,21 @@ app.post('/api/bookings/:id/call/:callSessionId/accept', authRequired, async (re
     });
   }
 
-  const acceptedSession =
-    prevState === 'CALL_CONNECTED'
-      ? session
-      : await CallSession.findOneAndUpdate(
-          {
-            callSessionId: session.callSessionId,
-            status: { $in: ['CALL_INITIATED', 'CALL_RINGING'] },
-          },
-          {
-            $set: {
-              status: 'CALL_CONNECTED',
-              connectedAt: new Date(),
-            },
-          },
-          { returnDocument: 'after' }
-        );
+  let acceptedSession = prevState === CALL_STATES.CALL_CONNECTED ? session : null;
+  if (!acceptedSession) {
+    const resTransition = await transitionCallSession(
+      CallSession,
+      session.callSessionId,
+      CALL_STATES.CALL_CONNECTED,
+      { answeredAt: new Date(), connectedAt: new Date() },
+      RINGING_CALL_STATES
+    );
+    if (resTransition.transitioned) {
+      acceptedSession = resTransition.session;
+    } else if (resTransition.alreadyInTarget) {
+      acceptedSession = resTransition.session;
+    }
+  }
 
   if (!acceptedSession) {
     const latest = await CallSession.findOne({ callSessionId: session.callSessionId }).lean();
@@ -11038,8 +11107,8 @@ app.post(['/api/bookings/:id/call/:callSessionId/end', '/api/bookings/:id/call/:
   const session = await CallSession.findOne({ callSessionId: req.params.callSessionId });
   if (!session) return res.status(404).json({ error: 'Call session not found.' });
 
-  // Idempotency: if already ended or rejected, return current state
-  if (session.status === 'CALL_ENDED' || session.status === 'CALL_REJECTED') {
+  // Idempotency: if already in any terminal state, return current state without overwriting
+  if (isTerminalCallState(session.status)) {
     return res.json({ success: true, status: session.status, durationSeconds: session.durationSeconds || 0, endReason: session.endReason });
   }
 
@@ -11053,45 +11122,64 @@ app.post(['/api/bookings/:id/call/:callSessionId/end', '/api/bookings/:id/call/:
   }
 
   const { reason } = req.body;
-  const isReject = reason === 'declined' || session.status === 'CALL_RINGING';
+  const isReject = reason === 'declined' || RINGING_CALL_STATES.includes(session.status);
   const endedAt = new Date();
   const duration = session.connectedAt ? Math.max(0, Math.round((endedAt - new Date(session.connectedAt)) / 1000)) : 0;
+  const targetStatus = isReject && !session.connectedAt ? CALL_STATES.CALL_REJECTED : CALL_STATES.CALL_ENDED;
+  const resolvedReason = reason || (isReject ? 'declined' : 'normal');
 
-  session.status = isReject && !session.connectedAt ? 'CALL_REJECTED' : 'CALL_ENDED';
-  session.endedAt = endedAt;
-  session.durationSeconds = duration;
-  session.endReason = reason || (isReject ? 'declined' : 'normal');
-  await session.save();
+  const { transitioned, session: updatedSession } = await transitionCallSession(
+    CallSession,
+    session.callSessionId,
+    targetStatus,
+    {
+      endedAt,
+      durationSeconds: duration,
+      endReason: resolvedReason,
+    },
+    ACTIVE_CALL_STATES
+  );
+  if (!transitioned || !updatedSession) {
+    const latest = await CallSession.findOne({ callSessionId: session.callSessionId }).lean();
+    return res.json({
+      success: true,
+      status: latest?.status || session.status,
+      durationSeconds: latest?.durationSeconds || 0,
+      endReason: latest?.endReason || resolvedReason,
+    });
+  }
+  const finalSession = updatedSession;
 
   // Suppress any remaining ringing push notification for this call
   NotificationOutbox.updateMany(
     {
       channel: 'PUSH',
       $or: [
-        { 'payload.metadata.callSessionId': session.callSessionId },
-        { notificationId: `call_init_${session.callSessionId}` }
+        { 'payload.metadata.callSessionId': finalSession.callSessionId },
+        { notificationId: `call_init_${finalSession.callSessionId}` }
       ],
       status: { $in: ['PENDING', 'PROCESSING', 'FAILED'] },
     },
-    { $set: { status: 'DEAD_LETTER', lastError: `Call already ${session.status}`, nextRetryAt: null } }
+    { $set: { status: 'DEAD_LETTER', lastError: `Call already ${finalSession.status}`, nextRetryAt: null } }
   ).catch(() => {});
 
   const endPayload = {
     type: 'call_ended',
-    callSessionId: session.callSessionId,
-    bookingId: session.bookingId,
+    callSessionId: finalSession.callSessionId,
+    bookingId: finalSession.bookingId,
+    status: finalSession.status,
     durationSeconds: duration,
-    reason: session.endReason,
+    reason: finalSession.endReason,
   };
 
-  broadcastToRoom(session.bookingId, endPayload);
-  broadcastToRoom(`user_${session.callerId}`, endPayload);
-  broadcastToRoom(`user_${session.receiverId}`, endPayload);
+  broadcastToRoom(finalSession.bookingId, endPayload);
+  broadcastToRoom(`user_${finalSession.callerId}`, endPayload);
+  broadcastToRoom(`user_${finalSession.receiverId}`, endPayload);
 
-  sendCallDismissPush(session.receiverId, session.receiverRole, session.callSessionId, session.bookingId, session.endReason || 'ended');
-  sendCallDismissPush(session.callerId, session.callerRole, session.callSessionId, session.bookingId, session.endReason || 'ended');
+  sendCallDismissPush(finalSession.receiverId, finalSession.receiverRole, finalSession.callSessionId, finalSession.bookingId, finalSession.endReason || 'ended');
+  sendCallDismissPush(finalSession.callerId, finalSession.callerRole, finalSession.callSessionId, finalSession.bookingId, finalSession.endReason || 'ended');
 
-  return res.json({ success: true, status: session.status, durationSeconds: duration, endReason: session.endReason });
+  return res.json({ success: true, status: finalSession.status, durationSeconds: duration, endReason: finalSession.endReason });
 });
 
 // 6. Call History for Booking
@@ -15824,4 +15912,4 @@ if (require.main === module) {
   startServer();
 }
 
-module.exports = { app, server, startServer, handleGracefulShutdown, setupWebSocketServer, calculateAuthoritativePrice, processOutboxQueue };
+module.exports = { app, server, startServer, handleGracefulShutdown, setupWebSocketServer, calculateAuthoritativePrice, processOutboxQueue, createAndDispatchNotification };

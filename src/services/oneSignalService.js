@@ -266,7 +266,14 @@ async function sendNotificationToUser(userId, { title, body, data = {}, sound = 
 
   const isChatMessage = data?.type === 'CHAT_MESSAGE' || data?.type === 'chat_message';
   const isIncomingCall = data?.type === 'INCOMING_CALL' || data?.type === 'incoming_call';
-  const channelId = isChatMessage ? 'homestepin_messages_v2' : 'homestepin_jobs_v3';
+  const isSilentControl =
+    data?.silent === true ||
+    ['CALL_DISMISS', 'CALL_CANCELLED', 'CALL_ENDED', 'CALL_MISSED'].includes(String(data?.type || '').toUpperCase());
+  const channelId = isIncomingCall
+    ? 'homestepin_calls_v3'
+    : isChatMessage
+      ? 'homestepin_messages_v2'
+      : 'homestepin_jobs_v3';
 
   const externalIds = new Set([String(userId)]);
   let userSubscriptions = [];
@@ -314,46 +321,57 @@ async function sendNotificationToUser(userId, { title, body, data = {}, sound = 
     console.log(`[OneSignal Dispatch] correlationId=${correlationId} appType=${appType} type=${data?.type || 'STANDARD'} aliases=${Array.from(externalIds).length} knownSubscriptions=${userSubscriptions.length}`);
   }
 
+  const buildPayload = (targeting, idempotencyKey) => {
+    const base = {
+      ...targeting,
+      data: {
+        ...data,
+        correlationId,
+      },
+      idempotency_key: idempotencyKey,
+      collapse_id: correlationId,
+      priority: 10,
+      ttl: isIncomingCall || isSilentControl ? 40 : 86400,
+    };
+    if (isSilentControl) {
+      base.content_available = true;
+    } else {
+      base.headings = { en: title };
+      base.contents = { en: body };
+      base.ios_sound = sound;
+      base.existing_android_channel_id = channelId;
+    }
+    return base;
+  };
+
   // 1. Primary Dispatch: Target by external_id aliases
-  const primaryResult = await sendOneSignalRequest({
-    include_aliases: {
-      external_id: Array.from(externalIds),
-    },
-    target_channel: 'push',
-    headings: { en: title },
-    contents: { en: body },
-    data: {
-      ...data,
-      correlationId,
-    },
-    idempotency_key: correlationId,
-    collapse_id: correlationId,
-    ios_sound: sound,
-    existing_android_channel_id: channelId,
-    priority: 10,
-    ttl: isIncomingCall ? 40 : 86400,
-  }, appType);
+  const primaryResult = await sendOneSignalRequest(
+    buildPayload(
+      {
+        include_aliases: {
+          external_id: Array.from(externalIds),
+        },
+        target_channel: 'push',
+      },
+      correlationId
+    ),
+    appType
+  );
 
   // 2. Safe Fallback: If alias dispatch produced 0 recipients, fall back to validated active subscription IDs
   if (!primaryResult.success && primaryResult.isZeroRecipients && userSubscriptions.length > 0) {
     if (process.env.NODE_ENV !== 'test') {
       console.log(`[OneSignal Dispatch Fallback] correlationId=${correlationId} targeting ${userSubscriptions.length} registered subscriptions`);
     }
-    const fallbackResult = await sendOneSignalRequest({
-      include_subscription_ids: userSubscriptions,
-      headings: { en: title },
-      contents: { en: body },
-      data: {
-        ...data,
-        correlationId,
-      },
-      idempotency_key: `${correlationId}_sub_fallback`,
-      collapse_id: correlationId,
-      ios_sound: sound,
-      existing_android_channel_id: channelId,
-      priority: 10,
-      ttl: isIncomingCall ? 40 : 86400,
-    }, appType);
+    const fallbackResult = await sendOneSignalRequest(
+      buildPayload(
+        {
+          include_subscription_ids: userSubscriptions,
+        },
+        `${correlationId}_sub_fallback`
+      ),
+      appType
+    );
 
     if (fallbackResult.success && fallbackResult.recipients > 0) {
       return {
@@ -474,7 +492,7 @@ async function notifyJobOfferToWorkers(workerUserIds, booking) {
       bookingId: String(booking.customId || booking._id || booking.id),
       service: booking.service,
     },
-    existing_android_channel_id: 'homestepin_jobs_v2',
+    existing_android_channel_id: 'homestepin_jobs_v3',
     priority: 10,
   }, 'partner');
 }
