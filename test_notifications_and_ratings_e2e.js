@@ -1,9 +1,5 @@
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-notifications-ratings';
-process.env.ONESIGNAL_APP_ID = '28d1903d-40bf-4e76-9e0a-b2b005df2aae';
-process.env.ONESIGNAL_REST_API_KEY = 'test-onesignal-key';
-process.env.ONESIGNAL_PARTNER_APP_ID = 'partner-test-app-id';
-process.env.ONESIGNAL_PARTNER_REST_API_KEY = 'test-partner-key';
 
 const assert = require('assert');
 const http = require('http');
@@ -13,7 +9,7 @@ const jwt = require('jsonwebtoken');
 
 const { app, processOutboxQueue } = require('./server');
 const { signAccess } = require('./src/authTokens');
-const oneSignalService = require('./src/services/oneSignalService');
+const fcmService = require('./src/services/fcmService');
 const User = require('./src/models/User');
 const Service = require('./src/models/Service');
 const Booking = require('./src/models/Booking');
@@ -85,12 +81,15 @@ async function runTests() {
     ]);
 
     const dispatchedPayloads = [];
-    oneSignalService.setTestOneSignalTransport(async (payload, appType) => {
+    fcmService.setTestFcmTransport(async (payload, appType) => {
       dispatchedPayloads.push({ ...payload, appType });
       return {
-        success: true,
-        id: `os_msg_${dispatchedPayloads.length}`,
-        recipients: 1,
+        successCount: payload.tokens.length,
+        failureCount: 0,
+        responses: payload.tokens.map((_, idx) => ({
+          success: true,
+          messageId: `projects/homestepin-bf3b8/messages/fcm_msg_${dispatchedPayloads.length}_${idx}`,
+        })),
       };
     });
 
@@ -105,6 +104,7 @@ async function runTests() {
       phone: '9999990001',
       role: 'customer',
       passwordHash: 'hash',
+      fcmTokens: [{ token: 'fcm-token-cust-e2e-1', platform: 'android', appType: 'customer' }],
     });
 
     const worker = await User.create({
@@ -219,10 +219,11 @@ async function runTests() {
       const outboxes = await NotificationOutbox.find({ eventId: `evt_cod_collected_${codBooking1.customId}` }).lean();
       assert.strictEqual(notifs.length, 1);
       assert.strictEqual(outboxes.length, 1);
-      assert.strictEqual(outboxes[0].status, 'DELIVERED');
+      assert.strictEqual(outboxes[0].status, 'ACCEPTED');
       assert.strictEqual(dispatchedPayloads.length, 1);
-      assert.strictEqual(dispatchedPayloads[0].idempotency_key, `evt_cod_collected_${codBooking1.customId}`);
-      assert.strictEqual(dispatchedPayloads[0].collapse_id, `evt_cod_collected_${codBooking1.customId}`);
+      assert.strictEqual(outboxes[0].providerResponse.provider, 'fcm');
+      assert.strictEqual(dispatchedPayloads[0].data.correlationId, `evt_cod_collected_${codBooking1.customId}`);
+      assert.strictEqual(dispatchedPayloads[0].android.notification.tag, `evt_cod_collected_${codBooking1.customId}`);
     });
 
     await test('2. Retrying confirm-cash-collected API returns 409 and sends 0 duplicate notifications', async () => {
@@ -270,7 +271,7 @@ async function runTests() {
       await flushOutbox();
 
       assert.strictEqual(dispatchedPayloads.length, 2);
-      assert.strictEqual(dispatchedPayloads[1].idempotency_key, `evt_cod_collected_${codBooking2.customId}`);
+      assert.strictEqual(dispatchedPayloads[1].data.correlationId, `evt_cod_collected_${codBooking2.customId}`);
     });
 
     // ── RATING TESTS ────────────────────────────────────────────────

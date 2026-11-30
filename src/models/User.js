@@ -121,7 +121,7 @@ const userSchema = new mongoose.Schema(
       resendCooldownExpires: Date,
       resendCount: { type: Number, default: 0 },
     },
-    // OneSignal & Device Push Notification Subscriptions
+    // Legacy subscription fields retained for historical user records; delivery uses FCM tokens.
     pushSubscriptions: [
       {
         subscriptionId: { type: String, required: true },

@@ -12,8 +12,8 @@ const jwt = require('jsonwebtoken');
 
 const { connectDb, disconnectDb } = require('../src/db');
 const User = require('../src/models/User');
+const config = require('../src/config');
 const fcmService = require('../src/services/fcmService');
-const oneSignalService = require('../src/services/oneSignalService');
 const { app } = require('../server');
 
 let server;
@@ -88,6 +88,12 @@ async function main() {
   const partnerToken = signToken(partner);
 
   await runTest('Missing/invalid FCM credentials handled safely without crashing', async () => {
+    const prevConfig = {
+      projectId: config.fcmProjectId,
+      clientEmail: config.fcmClientEmail,
+      privateKey: config.fcmPrivateKey,
+      serviceAccountJson: config.fcmServiceAccountJson,
+    };
     const prevProj = process.env.FCM_PROJECT_ID;
     const prevKey = process.env.FCM_PRIVATE_KEY;
     const prevEmail = process.env.FCM_CLIENT_EMAIL;
@@ -97,9 +103,13 @@ async function main() {
     delete process.env.FCM_PRIVATE_KEY;
     delete process.env.FCM_CLIENT_EMAIL;
     delete process.env.FCM_SERVICE_ACCOUNT_JSON;
+    config.fcmProjectId = '';
+    config.fcmClientEmail = '';
+    config.fcmPrivateKey = '';
+    config.fcmServiceAccountJson = '';
 
     const appInst = fcmService.initFcmApp();
-    assert.strictEqual(appInst, null);
+    assert.ok(!appInst, 'FCM app must remain uninitialized without test credentials.');
 
     // Malformed private key
     process.env.FCM_PROJECT_ID = 'homestepin-bf3b8';
@@ -112,10 +122,24 @@ async function main() {
     assert.strictEqual(status.expectedProjectId, 'homestepin-bf3b8');
     assert.ok(status.error);
 
+    // Reject credentials for the legacy Firebase project without echoing credential material.
+    process.env.FCM_PROJECT_ID = 'step-in-6dbd6';
+    process.env.FCM_CLIENT_EMAIL = 'legacy@step-in-6dbd6.iam.gserviceaccount.com';
+    process.env.FCM_PRIVATE_KEY = 'unused-test-secret';
+    const wrongProjectInst = fcmService.initFcmApp();
+    assert.strictEqual(wrongProjectInst, null);
+    const wrongProjectStatus = fcmService.getFcmStatus();
+    assert.ok(wrongProjectStatus.error.includes('must target Firebase project homestepin-bf3b8'));
+    assert.ok(!wrongProjectStatus.error.includes('unused-test-secret'));
+
     if (prevProj) process.env.FCM_PROJECT_ID = prevProj; else delete process.env.FCM_PROJECT_ID;
     if (prevKey) process.env.FCM_PRIVATE_KEY = prevKey; else delete process.env.FCM_PRIVATE_KEY;
     if (prevEmail) process.env.FCM_CLIENT_EMAIL = prevEmail; else delete process.env.FCM_CLIENT_EMAIL;
     if (prevJson) process.env.FCM_SERVICE_ACCOUNT_JSON = prevJson; else delete process.env.FCM_SERVICE_ACCOUNT_JSON;
+    config.fcmProjectId = prevConfig.projectId;
+    config.fcmClientEmail = prevConfig.clientEmail;
+    config.fcmPrivateKey = prevConfig.privateKey;
+    config.fcmServiceAccountJson = prevConfig.serviceAccountJson;
   });
 
   await runTest('Customer and Partner register separate FCM tokens with appType isolation', async () => {
@@ -127,7 +151,7 @@ async function main() {
       fcmToken: fakeCustFcm,
       appType: 'customer',
       platform: 'android',
-      deviceId: 'android_cust_1',
+      deviceId: 'customer_installation_1',
     });
     assert.strictEqual(r1.status, 200);
 
@@ -149,6 +173,34 @@ async function main() {
     const partWrongApp = await fcmService.resolveTargetFcmTokens(String(partner._id), 'customer');
     assert.deepStrictEqual(partResolved.tokens, [fakePartFcm]);
     assert.deepStrictEqual(partWrongApp.tokens, []);
+
+    const customerSecondDeviceToken = 'fcm_cust_token_' + 'd'.repeat(50);
+    const secondDevice = await req('POST', '/api/notifications/register-device', custToken, {
+      fcmToken: customerSecondDeviceToken,
+      appType: 'customer',
+      platform: 'android',
+      deviceId: 'customer_installation_2',
+    });
+    assert.strictEqual(secondDevice.status, 200);
+
+    const customerRefreshedToken = 'fcm_cust_refresh_' + 'e'.repeat(50);
+    const refreshed = await req('POST', '/api/notifications/register-device', custToken, {
+      fcmToken: customerRefreshedToken,
+      appType: 'customer',
+      platform: 'android',
+      deviceId: 'customer_installation_1',
+    });
+    assert.strictEqual(refreshed.status, 200);
+    const multiDeviceTokens = await fcmService.resolveTargetFcmTokens(String(customer._id), 'customer');
+    assert.deepStrictEqual(multiDeviceTokens.tokens.sort(), [customerRefreshedToken, customerSecondDeviceToken].sort());
+
+    const spoofedAppType = await req('POST', '/api/notifications/register-device', custToken, {
+      fcmToken: 'fcm_spoofed_' + 'f'.repeat(50),
+      appType: 'partner',
+      platform: 'android',
+      deviceId: 'customer_installation_spoof',
+    });
+    assert.strictEqual(spoofedAppType.status, 403);
   });
 
   await runTest('FCM dispatch succeeds, prunes invalid tokens, and avoids duplicate OneSignal sends', async () => {
@@ -162,7 +214,6 @@ async function main() {
     });
 
     const fcmSent = [];
-    const oneSignalSent = [];
 
     fcmService.setTestFcmTransport(async (payload, appType) => {
       fcmSent.push({ payload, appType });
@@ -177,11 +228,6 @@ async function main() {
       };
     });
 
-    oneSignalService.setTestOneSignalTransport(async (payload, appType) => {
-      oneSignalSent.push({ payload, appType });
-      return { success: true, id: 'os_1', recipients: 1 };
-    });
-
     const res = await fcmService.sendToUser(
       String(partner._id),
       { title: 'New Job', body: 'AC Service in Trichy', data: { type: 'NEW_JOB_OFFER', bookingId: 'BK-1' } },
@@ -193,7 +239,6 @@ async function main() {
     assert.strictEqual(res.recipients, 1);
     assert.strictEqual(res.prunedTokensCount, 1);
     assert.strictEqual(fcmSent.length, 1);
-    assert.strictEqual(oneSignalSent.length, 0, 'OneSignal must not duplicate when FCM succeeds');
 
     // Verify stale token was pruned from User.fcmTokens
     const afterResolved = await fcmService.resolveTargetFcmTokens(String(partner._id), 'partner');
@@ -205,16 +250,18 @@ async function main() {
     const custFcm = freshCust.fcmTokens[0].token;
     const delRes = await req('POST', '/api/notifications/unregister-device', custToken, {
       fcmToken: custFcm,
-      deviceId: 'android_cust_1',
+      deviceId: 'customer_installation_1',
     });
     assert.strictEqual(delRes.status, 200);
     const after = await fcmService.resolveTargetFcmTokens(String(customer._id), 'customer');
-    assert.strictEqual(after.tokens.length, 0);
+    assert.strictEqual(after.tokens.length, 1);
+    assert.notStrictEqual(after.tokens[0], custFcm);
   });
 
   await runTest('Public config exposes sanitized FCM status with zero secrets', async () => {
     const res = await req('GET', '/api/notifications/public-config');
     assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.body.provider, 'fcm');
     assert.ok(res.body.fcm);
     assert.strictEqual(res.body.fcm.expectedProjectId, 'homestepin-bf3b8');
     const serialized = JSON.stringify(res.body);

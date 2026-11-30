@@ -11,7 +11,7 @@ const notificationOutboxSchema = new mongoose.Schema(
     payload: { type: mongoose.Schema.Types.Mixed, required: true },
     status: {
       type: String,
-      enum: ['PENDING', 'PROCESSING', 'DELIVERED', 'FAILED', 'DEAD_LETTER'],
+      enum: ['PENDING', 'PROCESSING', 'ACCEPTED', 'DELIVERED', 'FAILED', 'DEAD_LETTER'],
       default: 'PENDING',
       index: true,
     },
@@ -20,6 +20,7 @@ const notificationOutboxSchema = new mongoose.Schema(
     lastError: { type: String, default: null },
     providerMessageId: { type: String, default: null, index: true },
     providerResponse: { type: mongoose.Schema.Types.Mixed, default: null },
+    providerAcceptedAt: { type: Date, default: null },
     nextRetryAt: { type: Date, default: Date.now, index: true },
     deliveredAt: { type: Date, default: null },
     lockedBy: { type: String, default: null, index: true },

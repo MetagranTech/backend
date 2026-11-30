@@ -122,22 +122,37 @@ async function runTests() {
   console.log('================================================================\n');
 
   // =========================================================================
-  // PART A: Live Resend Cloud API Integration Tests
+  // PART A: Resend Client Configuration & Policy Verification
+  // (Uses mocked client by default in test mode so npm test never sends live emails)
   // =========================================================================
-  console.log('--- PART A: Live Resend Cloud API Integration Tests ---');
+  const runLiveResend = process.env.ALLOW_LIVE_RESEND_TESTS === 'true';
+  console.log(`--- PART A: Resend Client Integration Tests (${runLiveResend ? 'LIVE' : 'MOCKED'}) ---`);
 
   const liveApiKey = (process.env.RESEND_API_KEY || '').trim();
-  const resendClient = new Resend(liveApiKey);
+  const mockResendClient = (apiKey) => ({
+    emails: {
+      send: async (payload) => {
+        if (!apiKey || apiKey.includes('invalid')) {
+          return { error: { statusCode: 401, message: 'API key is invalid' } };
+        }
+        if (String(payload.to || '').includes('unverified-recipient-probe')) {
+          return { error: { statusCode: 422, message: 'You can only send testing email addresses to your own email address.' } };
+        }
+        return { data: { id: `resend-mock-${Date.now()}` }, error: null };
+      },
+    },
+  });
+  const resendClient = runLiveResend ? new Resend(liveApiKey) : mockResendClient(liveApiKey);
 
-  // 1. Live Resend Client Authentication
-  console.log('\nTEST 1: Live Resend API Client Authentication');
+  // 1. Resend Client Configuration
+  console.log('\nTEST 1: Resend API Client Configuration');
   assert(Boolean(liveApiKey && liveApiKey.startsWith('re_')), 'RESEND_API_KEY is present and starts with re_');
   const resendConfigStatus = resendService.validateResendConfig();
   assert(resendConfigStatus.configured === true, 'resendService reports configured: true');
   assert(resendConfigStatus.isPlaceholder === false, 'resendService reports API key is not a placeholder');
 
-  // 2. Live Email Delivery to Resend Official Sandbox Endpoint
-  console.log('\nTEST 2: Live Email Delivery via Resend Cloud API (delivered@resend.dev)');
+  // 2. Email Delivery to Resend Sandbox Endpoint
+  console.log('\nTEST 2: Email Delivery via Resend Client (delivered@resend.dev)');
   let liveDeliveryResult = null;
   try {
     liveDeliveryResult = await resendClient.emails.send({
@@ -153,22 +168,22 @@ async function runTests() {
 
   assert(
     Boolean(liveDeliveryResult && liveDeliveryResult.data && liveDeliveryResult.data.id),
-    'Live Resend API accepted delivery request and generated message ID',
+    'Resend client accepted delivery request and generated message ID',
     liveDeliveryResult?.error ? JSON.stringify(liveDeliveryResult.error) : 'No data returned'
   );
   if (liveDeliveryResult?.data?.id) {
-    console.log(`    [Live Delivery Confirmed] Resend Message ID: ${liveDeliveryResult.data.id}`);
+    console.log(`    [Delivery Confirmed] Resend Message ID: ${liveDeliveryResult.data.id}`);
   }
 
-  // 3. Live Verified Custom Domain Dispatch (homestepin.com)
-  console.log('\nTEST 3: Live Resend Verified Custom Domain Acceptance');
+  // 3. Verified Custom Domain Dispatch (homestepin.com)
+  console.log('\nTEST 3: Resend Verified Custom Domain Acceptance');
   let verifiedDomainResult = null;
   try {
     verifiedDomainResult = await resendClient.emails.send({
       from: 'HomeStepIn <otp@homestepin.com>',
       to: 'delivered@resend.dev',
       subject: 'Your HomeStepIn verification code',
-      html: '<p>Live delivery test from verified domain</p>',
+      html: '<p>Delivery test from verified domain</p>',
     });
   } catch (err) {
     verifiedDomainResult = { error: err };
@@ -176,12 +191,12 @@ async function runTests() {
 
   assert(
     Boolean(verifiedDomainResult && verifiedDomainResult.data && verifiedDomainResult.data.id),
-    'Resend successfully accepts emails from verified custom domain homestepin.com',
+    'Resend accepts emails from verified custom domain homestepin.com',
     `Result: ${JSON.stringify(verifiedDomainResult?.error || verifiedDomainResult?.data)}`
   );
 
-  // 4. Live Unverified Recipient Handling in Sandbox
-  console.log('\nTEST 4: Live Resend Sandbox Recipient Policy Enforcement');
+  // 4. Unverified Recipient Handling in Sandbox
+  console.log('\nTEST 4: Resend Sandbox Recipient Policy Enforcement');
   let sandboxRecipientResult = null;
   try {
     sandboxRecipientResult = await resendClient.emails.send({
@@ -196,15 +211,15 @@ async function runTests() {
 
   assert(
     Boolean(sandboxRecipientResult?.error && (sandboxRecipientResult.error.statusCode === 422 || /testing email address/i.test(sandboxRecipientResult.error.message))),
-    'Resend correctly rejects unverified recipient addresses in sandbox mode',
+    'Resend rejects unverified recipient addresses in sandbox mode',
     `Result: ${JSON.stringify(sandboxRecipientResult?.error)}`
   );
 
-  // 5. Live Invalid API Key Handling
+  // 5. Invalid API Key Handling
   console.log('\nTEST 5: Resend Invalid API Key Handling');
   let invalidKeyResult = null;
   try {
-    const badClient = new Resend('re_invalid_api_key_for_testing_123456');
+    const badClient = runLiveResend ? new Resend('re_invalid_api_key_for_testing_123456') : mockResendClient('re_invalid_api_key_for_testing_123456');
     invalidKeyResult = await badClient.emails.send({
       from: 'HomeStepIn <onboarding@resend.dev>',
       to: 'delivered@resend.dev',
@@ -217,7 +232,7 @@ async function runTests() {
 
   assert(
     Boolean(invalidKeyResult?.error && (invalidKeyResult.error.statusCode === 401 || /invalid api key|api key/i.test(invalidKeyResult.error.message))),
-    'Resend correctly returns 401 Unauthorized for invalid API keys',
+    'Resend returns 401 Unauthorized for invalid API keys',
     `Result: ${JSON.stringify(invalidKeyResult?.error)}`
   );
 

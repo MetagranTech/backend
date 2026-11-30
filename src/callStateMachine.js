@@ -165,6 +165,27 @@ async function transitionCallSession(
   };
 }
 
+/**
+ * Atomically terminates all active (non-terminal) CallSessions for the given bookingId(s).
+ */
+async function terminateActiveBookingCalls(CallSessionModel, bookingIds, endReason = 'superseded') {
+  const ids = (Array.isArray(bookingIds) ? bookingIds : [bookingIds]).filter(Boolean);
+  if (!ids.length) return { modifiedCount: 0 };
+  return CallSessionModel.updateMany(
+    {
+      bookingId: { $in: ids },
+      status: { $in: ACTIVE_CALL_STATES },
+    },
+    {
+      $set: {
+        status: CALL_STATES.CALL_ENDED,
+        endedAt: new Date(),
+        endReason,
+      },
+    }
+  );
+}
+
 module.exports = {
   CALL_STATES,
   ACTIVE_CALL_STATES,
@@ -175,4 +196,5 @@ module.exports = {
   canTransitionCallState,
   getAllowedSourceStates,
   transitionCallSession,
+  terminateActiveBookingCalls,
 };

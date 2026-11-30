@@ -12,6 +12,7 @@
  * 6. Non-targeted sessions preserved: valid users remain authenticated
  */
 
+process.env.NODE_ENV = 'test';
 const http = require('http');
 const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');

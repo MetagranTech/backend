@@ -46,7 +46,7 @@ async function getOrCreatePartnerAccount(models, partnerId, partnerName = '') {
   return account;
 }
 
-async function getActiveCommissionConfig(asOfDate = new Date()) {
+async function getActiveCommissionConfig(asOfDate = new Date(), { bootstrap = true } = {}) {
   const models = getModels();
   const targetDate = asOfDate instanceof Date ? asOfDate : new Date(asOfDate);
 
@@ -68,6 +68,10 @@ async function getActiveCommissionConfig(asOfDate = new Date()) {
 
   if (anyPolicy) {
     return anyPolicy;
+  }
+
+  if (!bootstrap) {
+    return null;
   }
 
   // Bootstrap initial policy from environment if DB has zero policies yet
@@ -620,12 +624,21 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
 
 async function getAdminFinanceOverview() {
   const models = getModels();
-  const [accounts, pendingSettlements, approvedSettlements, activeCommission, pendingOutboxCount] = await Promise.all([
+  const [accounts, pendingSettlements, approvedSettlements, activeCommission, pendingOutboxCount, financeRecordCounts] = await Promise.all([
     models.PartnerFinancialAccount.find({}).sort({ outstandingCommission: -1 }).lean(),
     models.PartnerAdminSettlement.find({ status: 'PENDING' }).sort({ submittedAt: -1 }).lean(),
     models.PartnerAdminSettlement.find({ status: 'APPROVED' }).sort({ reviewedAt: -1 }).limit(50).lean(),
-    getActiveCommissionConfig(),
+    getActiveCommissionConfig(new Date(), { bootstrap: false }),
     FinanceOutbox.countDocuments({ status: { $in: ['PENDING', 'FAILED'] } }),
+    Promise.all([
+      models.PartnerFinancialAccount.countDocuments({}),
+      models.PartnerEarning.countDocuments({}),
+      models.PartnerAdminSettlement.countDocuments({}),
+      models.PlatformCommission.countDocuments({}),
+      models.FinancialAdjustment.countDocuments({}),
+      models.FinancialLedger.countDocuments({}),
+      models.FinancialAuditLog.countDocuments({}),
+    ]),
   ]);
 
   const totals = accounts.reduce(
@@ -652,6 +665,7 @@ async function getAdminFinanceOverview() {
 
   return {
     currency: 'INR',
+    dataState: financeRecordCounts.some(count => count > 0) ? 'loaded' : 'empty',
     overview: {
       ...totals,
       pendingSettlementsCount: pendingSettlements.length,
@@ -669,7 +683,7 @@ async function getAdminFinanceOverview() {
 async function getAdminPartnerAccount(partnerId) {
   const models = getModels();
   const pid = String(partnerId);
-  const account = await getOrCreatePartnerAccount(models, pid);
+  const account = await models.PartnerFinancialAccount.findOne({ partnerId: pid }).lean();
   const [earnings, settlements, adjustments, ledger] = await Promise.all([
     models.PartnerEarning.find({ partnerId: pid }).sort({ earnedAt: -1 }).limit(100).lean(),
     models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1 }).limit(100).lean(),

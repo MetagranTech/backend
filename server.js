@@ -35,6 +35,7 @@ const {
   TERMINAL_CALL_STATES,
   isTerminalCallState,
   transitionCallSession,
+  terminateActiveBookingCalls,
 } = require('./src/callStateMachine');
 const Payment = require('./src/models/Payment');
 const Review = require('./src/models/Review');
@@ -70,6 +71,7 @@ const {
 const warrantyService = require('./src/services/warrantyService');
 const complaintService = require('./src/services/complaintService');
 const financeService = require('./src/services/financeService');
+const { connectFinanceDb, getFinanceDbHealth } = require('./src/financeDb');
 const { reverseGeocode, geocodeAddress, searchPlaces, searchNearby, calculateRouteAndETA } = require('./src/geo');
 const OtpChallenge = require('./src/models/OtpChallenge');
 const { sendOtpEmail, sendPasswordResetEmail, maskEmail, getEmailDeliveryEligibility, assertProductionSafety } = require('./src/services/emailService');
@@ -82,7 +84,7 @@ const {
   canResend,
   verifyOtpForUser,
 } = otpService;
-const oneSignalService = require('./src/services/oneSignalService');
+const fcmService = require('./src/services/fcmService');
 const resendService = require('./src/services/resendService');
 const couponService = require('./src/services/couponService');
 const razorpayService = require('./src/services/razorpayService');
@@ -607,23 +609,11 @@ async function deactivateBookingCommunication(targetBooking, reason = 'booking_c
   try {
     const activeCallSessions = await CallSession.find({
       bookingId: { $in: allBookingIds },
-      status: { $in: ['CALL_RINGING', 'CALL_CONNECTED'] },
+      status: { $in: ACTIVE_CALL_STATES },
     });
 
     if (activeCallSessions.length > 0) {
-      await CallSession.updateMany(
-        {
-          bookingId: { $in: allBookingIds },
-          status: { $in: ['CALL_RINGING', 'CALL_CONNECTED'] },
-        },
-        {
-          $set: {
-            status: 'CALL_ENDED',
-            endedAt: new Date(),
-            endReason: reason,
-          },
-        }
-      );
+      await terminateActiveBookingCalls(CallSession, allBookingIds, reason);
 
       for (const session of activeCallSessions) {
         const callEndedPayload = {
@@ -1043,19 +1033,7 @@ function setupWebSocketServer(httpServer) {
           }
 
           // Ensure only one active call session per booking (clean up any previous ringing/active session)
-          await CallSession.updateMany(
-            {
-              bookingId: booking.customId || booking.id,
-              status: { $in: ['CALL_RINGING', 'CALL_CONNECTED'] },
-            },
-            {
-              $set: {
-                status: 'CALL_ENDED',
-                endedAt: new Date(),
-                endReason: 'superseded',
-              },
-            }
-          ).catch(() => {});
+          await terminateActiveBookingCalls(CallSession, booking.customId || booking.id, 'superseded').catch(() => {});
 
           const callerUserDoc = await findUserByIdOrIdentifier(user.sub).catch(() => null);
           const resolvedCallerName =
@@ -1083,22 +1061,18 @@ function setupWebSocketServer(httpServer) {
           // Timeout if unanswered after 35s (atomic: never overwrites an answered/connected call)
           setTimeout(async () => {
             try {
-              const timedOutSession = await CallSession.findOneAndUpdate(
+              const { transitioned, session: timedOutSession } = await transitionCallSession(
+                CallSession,
+                callSession.callSessionId,
+                CALL_STATES.MISSED,
                 {
-                  callSessionId: callSession.callSessionId,
-                  status: { $in: ['CALL_INITIATED', 'CALL_RINGING'] },
+                  endedAt: new Date(),
+                  durationSeconds: 0,
+                  endReason: 'missed',
                 },
-                {
-                  $set: {
-                    status: 'MISSED',
-                    endedAt: new Date(),
-                    durationSeconds: 0,
-                    endReason: 'missed',
-                  },
-                },
-                { returnDocument: 'after' }
+                RINGING_CALL_STATES
               );
-              if (timedOutSession) {
+              if (transitioned && timedOutSession) {
                 console.log(`[CALL_STATE] callId=${timedOutSession.callSessionId} event=ring_timeout prevState=CALL_RINGING nextState=MISSED reason=unanswered_35s`);
 
                 // Suppress any pending ringing push notification
@@ -1215,10 +1189,13 @@ function setupWebSocketServer(httpServer) {
 
           if (isReceiver) {
             if (isCommunicationDisabledForBooking(booking) && user.role !== 'admin') {
-              session.status = 'CALL_ENDED';
-              session.endedAt = new Date();
-              session.endReason = 'booking_completed';
-              await session.save();
+              await transitionCallSession(
+                CallSession,
+                session.callSessionId,
+                CALL_STATES.CALL_ENDED,
+                { endedAt: new Date(), endReason: 'booking_completed' },
+                ACTIVE_CALL_STATES
+              );
               const endedPayload = {
                 type: 'call_ended',
                 callSessionId: session.callSessionId,
@@ -2030,7 +2007,7 @@ async function processOutboxQueue() {
           }
         }
 
-        // Provider dispatch exclusively via OneSignal REST API
+        // Provider dispatch exclusively via direct Firebase Cloud Messaging (FCM HTTP v1)
         if (job.channel === 'PUSH') {
           const pushPayload = job.payload || {};
           const recipientId = job.recipientId;
@@ -2043,7 +2020,7 @@ async function processOutboxQueue() {
             ...(pushPayload.metadata || {}),
           };
 
-          // Dynamically route push notification to Customer vs Partner OneSignal App based on recipient role
+          // Dynamically route push notification to Customer vs Partner appType based on recipient role
           let appType = 'customer';
           try {
             const recipientUser = await findUserByIdOrIdentifier(recipientId);
@@ -2052,21 +2029,22 @@ async function processOutboxQueue() {
             }
           } catch (_) {}
 
-          const dispatchPromise = oneSignalService.sendNotificationToUser(recipientId, {
+          const dispatchPromise = fcmService.sendToUser(recipientId, {
             title: pushPayload.title,
             body: pushPayload.body,
             data: notificationData,
-            sound: pushPayload.sound || 'default',
+            sound: pushPayload.sound === null ? null : (pushPayload.sound || 'default'),
+            android: pushPayload.android || null,
           }, appType);
 
           const dispatchResult = await Promise.race([
             dispatchPromise,
-            new Promise((_, reject) => setTimeout(() => reject(new Error('OneSignal provider dispatch timed out (10s)')), 10000)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('FCM provider dispatch timed out (10s)')), 10000)),
           ]);
 
-          // Verification of OneSignal Provider Acceptance with recipients > 0
+          // Verification of FCM Provider Acceptance with recipients > 0
           if (!dispatchResult || !dispatchResult.success || !dispatchResult.id || dispatchResult.recipients === 0) {
-            const failureReason = dispatchResult?.error || (dispatchResult?.recipients === 0 ? 'OneSignal provider matched 0 device recipients (unregistered or unmapped alias)' : (dispatchResult?.reason || 'OneSignal provider rejected request'));
+            const failureReason = dispatchResult?.error || (dispatchResult?.recipients === 0 ? 'FCM provider matched 0 valid device tokens' : (dispatchResult?.reason || 'FCM provider rejected request'));
             const isPermanent = Boolean(dispatchResult?.isPermanent || dispatchResult?.skipped);
             const err = new Error(failureReason);
             err.isPermanent = isPermanent;
@@ -2074,20 +2052,20 @@ async function processOutboxQueue() {
             throw err;
           }
 
-          // Complete delivery ONLY upon confirmed OneSignal acceptance WITH RECIPIENTS > 0
-          console.log(`[OUTBOX_RESULT] notificationId=${job.notificationId} status=DELIVERED provider=onesignal providerMessageId=${dispatchResult.id} recipients=${dispatchResult.recipients}`);
+          // Record provider acceptance only; device receipt/display is not observable here.
+          console.log(`[OUTBOX_RESULT] notificationId=${job.notificationId} status=ACCEPTED provider=fcm providerMessageId=${dispatchResult.id} recipients=${dispatchResult.recipients}`);
           const deliveryResult = await NotificationOutbox.updateOne(
             { _id: job._id, lockedBy: OUTBOX_WORKER_ID, status: 'PROCESSING' },
             {
               $set: {
-                status: 'DELIVERED',
-                deliveredAt: new Date(),
+                status: 'ACCEPTED',
+                providerAcceptedAt: new Date(),
                 providerMessageId: String(dispatchResult.id),
                 providerResponse: {
-                  provider: 'onesignal',
+                  provider: 'fcm',
                   id: dispatchResult.id,
                   recipients: dispatchResult.recipients,
-                  targetedBy: dispatchResult.targetedBy || 'aliases',
+                  prunedTokensCount: dispatchResult.prunedTokensCount || 0,
                 },
                 lockedBy: null,
                 lockedAt: null,
@@ -3788,13 +3766,6 @@ app.post('/api/auth/verify-customer-otp', authRateLimiter, async (req, res) => {
       return res.status(400).json({ error: 'Invalid or expired verification code. Please request a new one.', code: 'INVALID_OTP' });
     }
 
-    if (!user.emailVerified) {
-      return res.status(400).json({
-        error: 'Password reset is only permitted for verified accounts. Please verify your email first.',
-        code: 'EMAIL_NOT_VERIFIED',
-      });
-    }
-
     if (user.emailVerified) {
       return res.status(400).json({ error: 'This email is already verified. You can sign in now.', code: 'ALREADY_VERIFIED' });
     }
@@ -3861,6 +3832,7 @@ app.post('/api/auth/forgot-password', authRateLimiter, async (req, res) => {
     // Zero-Knowledge Uniform Response: identical payload regardless of account existence, status, or role
     const uniformResponse = {
       success: true,
+      requiresOtp: true,
       message: 'If an account matching this identifier exists and is verified, a 6-digit password reset code has been sent to the registered email address.',
       expiresInSeconds: 300,
       resendCooldownSeconds: 60,
@@ -3887,13 +3859,13 @@ app.post('/api/auth/forgot-password', authRateLimiter, async (req, res) => {
       return res.status(200).json(uniformResponse);
     }
 
-    // Security Gate 2: Worker accounts cannot be recovered via Customer endpoint (strict account isolation)
-    if (user.role === 'worker' || (user.role !== 'customer' && user.role !== 'admin')) {
+    // Security Gate 2: Only customer, worker, and admin roles supported
+    if (user.role !== 'customer' && user.role !== 'worker' && user.role !== 'admin') {
       return res.status(200).json(uniformResponse);
     }
 
-    // Security Gate 3: Unverified accounts cannot reset password (must verify email first)
-    if (!user.emailVerified) {
+    // Security Gate 3: Unverified customer/admin accounts cannot reset password (must verify email first)
+    if (user.role !== 'worker' && !user.emailVerified) {
       console.log(`[Forgot Password] Refusing reset OTP for unverified account: ${user.email}`);
       return res.status(200).json(uniformResponse);
     }
@@ -3913,12 +3885,17 @@ app.post('/api/auth/forgot-password', authRateLimiter, async (req, res) => {
       });
     }
 
-    // Strict Delivery Rule: Send ONLY to verified email registered in MongoDB
+    // Strict Delivery Rule: Send ONLY to email registered in MongoDB
     const targetEmail = user.email.toLowerCase();
-    const plainOtp = await createOtpForUser(user, 'password_reset');
+    const isWorker = user.role === 'worker';
+    const plainOtp = await createOtpForUser(user, isWorker ? 'worker_password_reset' : 'password_reset');
 
     try {
-      await resendService.sendCustomerPasswordResetOtp({ to: targetEmail, otp: plainOtp });
+      if (isWorker) {
+        await resendService.sendWorkerPasswordResetOtp({ to: targetEmail, otp: plainOtp });
+      } else {
+        await resendService.sendCustomerPasswordResetOtp({ to: targetEmail, otp: plainOtp });
+      }
     } catch (emailErr) {
       console.error('[Forgot Password Email Delivery Failed]:', emailErr.message);
       try {
@@ -3949,7 +3926,8 @@ app.post('/api/auth/worker/forgot-password', authRateLimiter, async (req, res) =
 
     const uniformResponse = {
       success: true,
-      message: 'If a partner account with this email exists and is verified, a password reset code has been sent.',
+      requiresOtp: true,
+      message: 'If a partner account with this email exists, a password reset code has been sent.',
       expiresInSeconds: 300,
       resendCooldownSeconds: 60,
     };
@@ -3962,20 +3940,16 @@ app.post('/api/auth/worker/forgot-password', authRateLimiter, async (req, res) =
       return res.status(200).json(uniformResponse);
     }
 
-    // Registered but unverified partner email -> DO NOT send password reset OTP
-    if (!user.emailVerified) {
-      console.log(`[Worker Forgot Password] Refusing reset OTP for unverified partner account: ${cleanEmail}`);
-      return res.status(200).json(uniformResponse);
-    }
-
     if (user.status === 'disabled' || user.status === 'suspended') {
       return res.status(200).json(uniformResponse);
     }
 
     const resendCheck = canResend(user);
     if (!resendCheck.canResend) {
-      return res.status(200).json({
-        ...uniformResponse,
+      return res.status(429).json({
+        success: false,
+        error: `Please wait ${resendCheck.secondsRemaining} seconds before requesting another reset code.`,
+        code: 'RESEND_COOLDOWN_ACTIVE',
         resendCooldownSeconds: resendCheck.secondsRemaining,
       });
     }
@@ -4039,13 +4013,6 @@ app.post(['/api/auth/worker/verify-reset-otp', '/api/auth/worker/reset-password'
 
     if (!user) {
       return res.status(400).json({ error: 'Invalid or expired verification code. Please request a new one.', code: 'INVALID_OTP' });
-    }
-
-    if (!user.emailVerified) {
-      return res.status(400).json({
-        error: 'Password reset is only permitted for verified accounts. Please verify your email first.',
-        code: 'EMAIL_NOT_VERIFIED',
-      });
     }
 
     if (user.status === 'disabled' || user.status === 'suspended') {
@@ -4117,7 +4084,7 @@ app.post(['/api/auth/verify-reset-otp', '/api/auth/reset-password'], authRateLim
 
     let userQuery;
     if (normalizedEmail.includes('@')) {
-      userQuery = { email: normalizedEmail, role: { $in: ['customer', 'admin'] } };
+      userQuery = { email: normalizedEmail, role: { $in: ['customer', 'worker', 'admin'] } };
     } else {
       userQuery = {
         $or: [
@@ -4125,7 +4092,7 @@ app.post(['/api/auth/verify-reset-otp', '/api/auth/reset-password'], authRateLim
           { customId: normalizedEmail },
           { phone: normalizedEmail },
         ],
-        role: { $in: ['customer', 'admin'] },
+        role: { $in: ['customer', 'worker', 'admin'] },
       };
     }
 
@@ -4135,7 +4102,7 @@ app.post(['/api/auth/verify-reset-otp', '/api/auth/reset-password'], authRateLim
       return res.status(400).json({ error: 'Invalid or expired verification code. Please request a new one.', code: 'INVALID_OTP' });
     }
 
-    if (!user.emailVerified) {
+    if (user.role !== 'worker' && !user.emailVerified) {
       return res.status(400).json({
         error: 'Password reset is only permitted for verified accounts. Please verify your email first.',
         code: 'EMAIL_NOT_VERIFIED',
@@ -4146,7 +4113,7 @@ app.post(['/api/auth/verify-reset-otp', '/api/auth/reset-password'], authRateLim
       return res.status(403).json({ error: 'Your account is deactivated or suspended. Please contact support.', code: 'ACCOUNT_DISABLED' });
     }
 
-    const otpPurpose = 'password_reset';
+    const otpPurpose = user.role === 'worker' ? 'worker_password_reset' : 'password_reset';
     const result = await verifyOtpForUser(user, cleanOtp, otpPurpose);
 
     if (!result.success) {
@@ -9731,7 +9698,7 @@ app.patch('/api/worker/availability', authRequired, requireRoles('worker'), asyn
   return res.json({ success: true, online: worker.online });
 });
 
-// 1.1 Worker Push Token Registration (delegated to unified multi-device OneSignal & FCM handler)
+// 1.1 Worker Push Token Registration (delegated to unified multi-device FCM handler)
 app.post(['/api/worker/push-token', '/api/notifications/register-token'], authRequired, handleRegisterPushToken);
 
 // 1.2 Worker Push Token Unregistration (Logout / Disable)
@@ -10824,19 +10791,7 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
   }
 
   // Supersede any stale ringing/active call sessions on this booking
-  await CallSession.updateMany(
-    {
-      bookingId: booking.customId || booking.id,
-      status: { $in: ['CALL_INITIATED', 'CALL_RINGING', 'CALL_CONNECTED'] },
-    },
-    {
-      $set: {
-        status: 'CALL_ENDED',
-        endedAt: new Date(),
-        endReason: 'superseded',
-      },
-    }
-  ).catch(() => {});
+  await terminateActiveBookingCalls(CallSession, booking.customId || booking.id, 'superseded').catch(() => {});
 
   const callSession = await CallSession.create({
     callSessionId: `CALL-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -10898,23 +10853,30 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
   // Guarded 35s ring timeout (atomic: never terminates an answered/connected call)
   setTimeout(async () => {
     try {
-      const timedOutSession = await CallSession.findOneAndUpdate(
+      const { transitioned, session: timedOutSession } = await transitionCallSession(
+        CallSession,
+        callSession.callSessionId,
+        CALL_STATES.MISSED,
         {
-          callSessionId: callSession.callSessionId,
-          status: { $in: ['CALL_INITIATED', 'CALL_RINGING'] },
+          endedAt: new Date(),
+          durationSeconds: 0,
+          endReason: 'missed',
         },
-        {
-          $set: {
-            status: 'MISSED',
-            endedAt: new Date(),
-            durationSeconds: 0,
-            endReason: 'missed',
-          },
-        },
-        { returnDocument: 'after' }
+        RINGING_CALL_STATES
       );
-      if (timedOutSession) {
+      if (transitioned && timedOutSession) {
         console.log(`[CALL_STATE] ts=${new Date().toISOString()} callId=${timedOutSession.callSessionId} event=CALL_ENDED prevState=CALL_RINGING nextState=MISSED reason=unanswered_35s`);
+        NotificationOutbox.updateMany(
+          {
+            channel: 'PUSH',
+            $or: [
+              { 'payload.metadata.callSessionId': timedOutSession.callSessionId },
+              { notificationId: `call_init_${timedOutSession.callSessionId}` }
+            ],
+            status: { $in: ['PENDING', 'PROCESSING', 'FAILED'] },
+          },
+          { $set: { status: 'DEAD_LETTER', lastError: 'Call missed / timed out before delivery', nextRetryAt: null } }
+        ).catch(() => {});
         const missedPayload = {
           type: 'call_ended',
           callSessionId: timedOutSession.callSessionId,
@@ -10961,46 +10923,10 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
 
 const CALL_RING_TIMEOUT_MS = Math.max(10000, Number(process.env.CALL_RING_TIMEOUT_MS || 35000));
 
-function sendIncomingCallPush({
-  receiverId,
-  receiverRole,
-  callSessionId,
-  bookingId,
-  callerId,
-  callerName,
-  callerRole,
-}) {
-  if (!receiverId || !callSessionId) return;
-  const appType = (receiverRole === 'worker' || receiverRole === 'partner') ? 'partner' : 'customer';
-  oneSignalService.sendNotificationToUser(
-    receiverId,
-    {
-      title: `Incoming call from ${callerName || 'HomeStepIn'}`,
-      body: `Calling regarding Booking #${bookingId}`,
-      data: {
-        type: 'INCOMING_CALL',
-        eventType: 'INCOMING_CALL',
-        eventId: `call_init_${callSessionId}`,
-        callSessionId: String(callSessionId),
-        callId: String(callSessionId),
-        bookingId: bookingId ? String(bookingId) : '',
-        callerId: String(callerId || ''),
-        callerName: String(callerName || 'HomeStepIn'),
-        callerRole: String(callerRole || ''),
-        receiverId: String(receiverId),
-        receiverRole: String(receiverRole || ''),
-        priority: 'CRITICAL',
-        timestamp: String(Date.now()),
-      },
-    },
-    appType
-  ).catch(err => console.warn('[Direct Incoming Call OneSignal error]:', err.message));
-}
-
 function sendCallDismissPush(receiverId, receiverRole, callSessionId, bookingId, reason = 'ended') {
   if (!receiverId || !callSessionId) return;
   const appType = (receiverRole === 'worker' || receiverRole === 'partner') ? 'partner' : 'customer';
-  oneSignalService.sendNotificationToUser(
+  fcmService.sendToUser(
     receiverId,
     {
       title: 'Call Ended',
@@ -11033,10 +10959,13 @@ app.post('/api/bookings/:id/call/:callSessionId/accept', authRequired, async (re
 
   const booking = await findBookingById(session.bookingId);
   if (isCommunicationDisabledForBooking(booking) && req.auth.role !== 'admin') {
-    session.status = 'CALL_ENDED';
-    session.endedAt = new Date();
-    session.endReason = 'booking_completed';
-    await session.save();
+    await transitionCallSession(
+      CallSession,
+      session.callSessionId,
+      CALL_STATES.CALL_ENDED,
+      { endedAt: new Date(), endReason: 'booking_completed' },
+      ACTIVE_CALL_STATES
+    );
     return res.status(403).json({
       error: 'Cannot accept call: Booking has been completed.',
       code: 'COMMUNICATION_DEACTIVATED',
@@ -11227,54 +11156,34 @@ app.get('/api/webrtc/ice-servers', authRequired, (req, res) => {
 
 // ── 6. NOTIFICATIONS DOMAIN ───────────────────────────────────────────
 
-// Register Device OneSignal Subscription & Push Token (Multi-Device Safe & JWT-Authenticated)
+// Register Device FCM Push Token (Multi-Device Safe & JWT-Authenticated)
 async function handleRegisterPushToken(req, res) {
-  const token = req.body.subscriptionId || req.body.playerId || req.body.token || req.body.pushToken || req.body.fcmToken;
-  const fcmTok = req.body.fcmToken;
+  const token = req.body.fcmToken || req.body.token || req.body.pushToken;
   const { deviceId, platform, appType: bodyAppType } = req.body;
-  if (!token && !fcmTok) return res.status(400).json({ error: 'Push subscription token string is required.' });
+  if (!token) return res.status(400).json({ error: 'FCM token string is required.' });
 
   const user = await findUserByIdOrIdentifier(req.auth.sub);
   if (!user) return res.status(404).json({ error: 'User not found.' });
 
-  const cleanToken = String(token || fcmTok).trim();
+  const cleanFcm = String(token).trim();
   const cleanPlatform = ['android', 'ios', 'web'].includes(platform) ? platform : 'android';
   const cleanDeviceId = deviceId || `dev_${Date.now()}_${Math.floor(100 + Math.random() * 900)}`;
-  const normalizedAppType =
-    bodyAppType === 'partner' || bodyAppType === 'worker' || user.role === 'worker' || user.role === 'partner'
-      ? 'partner'
-      : 'customer';
-
-  // 1. Update pushSubscriptions (OneSignal)
-  if (!user.pushSubscriptions) user.pushSubscriptions = [];
-  if (!cleanToken.startsWith('dev_')) {
-    const existingSubIdx = user.pushSubscriptions.findIndex(
-      s => s.subscriptionId === cleanToken || (deviceId && s.deviceId === deviceId)
-    );
-    if (existingSubIdx !== -1) {
-      user.pushSubscriptions[existingSubIdx].subscriptionId = cleanToken;
-      user.pushSubscriptions[existingSubIdx].deviceId = cleanDeviceId;
-      user.pushSubscriptions[existingSubIdx].platform = cleanPlatform;
-      user.pushSubscriptions[existingSubIdx].lastSeenAt = new Date();
-    } else {
-      user.pushSubscriptions.push({
-        subscriptionId: cleanToken,
-        deviceId: cleanDeviceId,
-        platform: cleanPlatform,
-        lastSeenAt: new Date(),
-      });
-    }
-    if (user.pushSubscriptions.length > 10) {
-      user.pushSubscriptions = user.pushSubscriptions.slice(-10);
-    }
+  const normalizedAppType = user.role === 'worker' || user.role === 'partner' ? 'partner' : 'customer';
+  const requestedAppType = bodyAppType === 'worker' ? 'partner' : bodyAppType;
+  if (requestedAppType && requestedAppType !== normalizedAppType) {
+    return res.status(403).json({ error: 'Push token appType does not match the authenticated account.' });
   }
 
-  // 2. Store FCM transport token if provided
-  const cleanFcm = fcmTok ? String(fcmTok).trim() : cleanToken;
   if (!user.fcmTokens) user.fcmTokens = [];
   if (!cleanFcm.startsWith('dev_')) {
+    // Account-switching safety: detach this device token from any other user account
+    await User.updateMany(
+      { _id: { $ne: user._id }, 'fcmTokens.token': cleanFcm },
+      { $pull: { fcmTokens: { token: cleanFcm } } }
+    );
+
     const existingFcmIdx = user.fcmTokens.findIndex(
-      t => t.token === cleanFcm || (deviceId && t.deviceId === deviceId)
+      t => t.token === cleanFcm || (deviceId && t.deviceId === deviceId && (!t.appType || t.appType === normalizedAppType))
     );
     if (existingFcmIdx !== -1) {
       user.fcmTokens[existingFcmIdx].token = cleanFcm;
@@ -11305,8 +11214,8 @@ async function handleRegisterPushToken(req, res) {
 
   return res.json({
     success: true,
-    message: 'Push subscription token registered successfully.',
-    devicesCount: user.pushSubscriptions.length,
+    message: 'FCM push token registered successfully.',
+    devicesCount: user.fcmTokens.length,
   });
 }
 
@@ -11349,18 +11258,17 @@ app.post('/api/notifications/unregister-device', authRequired, handleDeregisterP
 
 // Public notification configuration & safe diagnostic endpoint
 app.get('/api/notifications/public-config', async (req, res) => {
-  const role = String(req.query.role || req.query.type || '').toLowerCase();
-  const isWorker = role === 'worker' || role === 'partner';
-  const customerConfig = oneSignalService.getOneSignalConfig('customer');
-  const partnerConfig = oneSignalService.getOneSignalConfig('partner');
+  const fcmStatus = fcmService.getFcmStatus();
 
   const baseResponse = {
-    provider: 'onesignal',
-    oneSignalAppId: isWorker
-      ? (config.oneSignalPartnerAppId || process.env.ONESIGNAL_PARTNER_APP_ID || '3ad71bb0-508d-4b7d-a09f-64754400c57b')
-      : (config.oneSignalAppId || process.env.ONESIGNAL_APP_ID || '28d1903d-40bf-4e76-9e0a-b2b005df2aae'),
-    customerConfigured: Boolean(customerConfig.isConfigured),
-    partnerConfigured: Boolean(partnerConfig.isConfigured),
+    provider: 'fcm',
+    fcm: {
+      configured: Boolean(fcmStatus.configured),
+      initialized: Boolean(fcmStatus.initialized),
+      expectedProjectId: fcmStatus.expectedProjectId,
+      appName: fcmStatus.appName,
+      error: fcmStatus.error || null,
+    },
   };
 
   // Safe read-only diagnostics for troubleshooting production booking dispatches
@@ -11368,7 +11276,7 @@ app.get('/api/notifications/public-config', async (req, res) => {
     try {
       const [recentBookings, recentOutbox, activeWorkers] = await Promise.all([
         Booking.find({}).sort({ createdAt: -1 }).limit(3).select('customId service category date time status createdAt').lean(),
-        NotificationOutbox.find({}).sort({ createdAt: -1 }).limit(5).select('notificationId type channel status attempts lastError providerMessageId createdAt deliveredAt').lean(),
+        NotificationOutbox.find({}).sort({ createdAt: -1 }).limit(5).select('notificationId type channel status attempts lastError providerMessageId createdAt providerAcceptedAt deliveredAt').lean(),
         User.find({ role: { $in: ['worker', 'partner'] }, status: { $in: ['active', 'approved'] } })
           .select('customId role status online services approvedServices pushSubscriptions')
           .lean(),
@@ -11399,6 +11307,7 @@ app.get('/api/notifications/public-config', async (req, res) => {
             channel: o.channel,
             attempts: o.attempts,
             lastError: o.lastError,
+            providerAcceptedAt: o.providerAcceptedAt,
             deliveredAt: o.deliveredAt,
             createdAt: o.createdAt,
           })),
@@ -11467,16 +11376,17 @@ app.get('/api/notifications/outbox/status', authRequired, async (req, res) => {
   if (req.auth.role !== 'admin') {
     return res.status(403).json({ error: 'Access denied. Administrative privileges required to monitor outbox health.' });
   }
-  const [pending, processing, delivered, failed, deadLetter] = await Promise.all([
+  const [pending, processing, acceptedByProvider, legacyDelivered, failed, deadLetter] = await Promise.all([
     NotificationOutbox.countDocuments({ status: 'PENDING' }),
     NotificationOutbox.countDocuments({ status: 'PROCESSING' }),
+    NotificationOutbox.countDocuments({ status: 'ACCEPTED' }),
     NotificationOutbox.countDocuments({ status: 'DELIVERED' }),
     NotificationOutbox.countDocuments({ status: 'FAILED' }),
     NotificationOutbox.countDocuments({ status: 'DEAD_LETTER' }),
   ]);
   return res.json({
     status: 'OK',
-    outbox: { pending, processing, delivered, failed, deadLetter },
+    outbox: { pending, processing, acceptedByProvider, legacyDelivered, failed, deadLetter },
   });
 });
 
@@ -11993,6 +11903,117 @@ async function handleGetAdminMetrics(req, res) {
 
 app.get('/api/admin/metrics', authRequired, requireRoles('admin'), handleGetAdminMetrics);
 app.get('/api/admin/dashboard', authRequired, requireRoles('admin'), handleGetAdminMetrics);
+
+// Finance data is isolated in its own Mongo connection. Every endpoint makes
+// that dependency explicit and returns JSON if it cannot be reached.
+const financeRoute = operation => async (req, res) => {
+  try {
+    await connectFinanceDb();
+    const result = await operation(req);
+    const financeDb = getFinanceDbHealth();
+    return res.json({
+      ...result,
+      financeDb,
+      dataAvailable: true,
+      dataState: result?.dataState || 'loaded',
+    });
+  } catch (err) {
+    const status = Number(err?.status) || 503;
+    const safeMessage = String(err?.message || 'Finance service is temporarily unavailable.')
+      .replace(/mongodb(?:\+srv)?:\/\/\S+/gi, 'mongodb://[redacted]')
+      .slice(0, 300);
+    const financeDb = { ...getFinanceDbHealth(), error: safeMessage };
+    console.error('[Admin Finance API Error]:', safeMessage);
+    return res.status(status).json({
+      error: safeMessage,
+      code: err?.code || (status === 503 ? 'FINANCE_DB_UNAVAILABLE' : 'FINANCE_REQUEST_FAILED'),
+      dataAvailable: false,
+      financeDb,
+    });
+  }
+};
+
+app.get('/api/admin/finance/overview', authRequired, requireRoles('admin'), financeRoute(async () => {
+  return financeService.getAdminFinanceOverview();
+}));
+app.get('/api/admin/finance/partners/:partnerId', authRequired, requireRoles('admin'), financeRoute(async req =>
+  financeService.getAdminPartnerAccount(req.params.partnerId)
+));
+app.get('/api/admin/finance/settlements', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const overview = await financeService.getAdminFinanceOverview();
+  const status = String(req.query.status || 'PENDING').toUpperCase();
+  const settlements = status === 'APPROVED'
+    ? overview.recentApprovedSettlements
+    : status === 'ALL'
+      ? [...overview.pendingSettlements, ...overview.recentApprovedSettlements]
+      : overview.pendingSettlements;
+  return { settlements };
+}));
+app.post('/api/admin/finance/settlements/:settlementId/review', authRequired, requireRoles('admin'), financeRoute(async req => ({
+  settlement: await financeService.reviewSettlement(req.params.settlementId, {
+    action: req.body?.action,
+    adminId: req.auth.sub,
+    reason: req.body?.reason,
+  }),
+})));
+app.get('/api/admin/finance/commission', authRequired, requireRoles('admin'), financeRoute(async () => ({
+  commission: await financeService.getActiveCommissionConfig(new Date(), { bootstrap: false }),
+})));
+app.post('/api/admin/finance/commission', authRequired, requireRoles('admin'), financeRoute(async req => ({
+  commission: await financeService.setCommissionConfig({
+    ...req.body,
+    adminId: req.auth.sub,
+  }),
+})));
+app.post('/api/admin/finance/adjustments', authRequired, requireRoles('admin'), financeRoute(async req => ({
+  adjustment: await financeService.createAdminAdjustment({
+    ...req.body,
+    adminId: req.auth.sub,
+  }),
+})));
+app.post('/api/admin/finance/reconcile', authRequired, requireRoles('admin'), financeRoute(async () => ({
+  result: await financeService.reconcileFinanceDatabase({ BookingModel: Booking, PaymentModel: Payment }),
+})));
+
+// Requeue only records with evidence of rejection by the retired OneSignal provider.
+// The existing outbox identity is preserved, preventing duplicate notifications.
+app.post('/api/admin/notifications/outbox/requeue-obsolete-provider', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const requestedLimit = Number(req.body?.limit || 100);
+    const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(100, Math.floor(requestedLimit))) : 100;
+    const obsoleteProviderEvidence = {
+      channel: 'PUSH',
+      status: 'DEAD_LETTER',
+      type: { $nin: ['INCOMING_CALL', 'CALL_DISMISS'] },
+      $or: [
+        { 'providerResponse.provider': { $regex: /^onesignal$/i } },
+        { lastError: { $regex: /ONESIGNAL_HTTP_ERR|OneSignal Dispatch|idempotency_key is not a valid UUID/i } },
+      ],
+    };
+    const candidates = await NotificationOutbox.find(obsoleteProviderEvidence)
+      .sort({ createdAt: 1 }).limit(limit).select('_id').lean();
+    let requeued = 0;
+    for (const candidate of candidates) {
+      const result = await NotificationOutbox.updateOne(
+        { _id: candidate._id, ...obsoleteProviderEvidence },
+        {
+          $set: {
+            status: 'PENDING', attempts: 0, nextRetryAt: new Date(), lockedBy: null, lockedAt: null,
+            lastError: 'Requeued after obsolete OneSignal provider failure; dispatch via direct FCM.',
+            providerResponse: { provider: 'fcm', requeuedFrom: 'onesignal', requeuedAt: new Date() },
+          },
+          $unset: { providerMessageId: '', providerAcceptedAt: '', deliveredAt: '' },
+        }
+      );
+      requeued += result.modifiedCount || 0;
+    }
+    if (requeued) setImmediate(processOutboxQueue);
+    return res.json({ requeued, scanned: candidates.length, limit, provider: 'fcm' });
+  } catch (err) {
+    console.error('[Outbox Requeue Error]:', err);
+    return res.status(500).json({ error: 'Could not requeue obsolete-provider notifications.', code: 'OUTBOX_REQUEUE_FAILED' });
+  }
+});
 
 // 2. Live Operations Monitor (Parallelized Booking & Worker Queries)
 app.get('/api/admin/live-ops', authRequired, requireRoles('admin'), async (req, res) => {
@@ -15839,6 +15860,21 @@ async function cleanLegacyCustomerAddresses() {
 }
 
 // ── Server Startup with Persistent Database Initialization ───────────
+// Unknown API paths and parser failures use JSON too, so browser callers never
+// receive Express' default HTML 404/error pages for an API request.
+app.use('/api', (req, res) => res.status(404).json({
+  error: `API route not found: ${req.method} ${req.originalUrl}`,
+  code: 'API_ROUTE_NOT_FOUND',
+}));
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = Number(err?.status || err?.statusCode) || 500;
+  return res.status(status).json({
+    error: status >= 500 ? 'The server could not complete this request.' : (err.message || 'Invalid request.'),
+    code: err?.code || 'API_REQUEST_FAILED',
+  });
+});
+
 let serverInstance = null;
 
 async function startServer() {

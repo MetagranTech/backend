@@ -1,9 +1,5 @@
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test_master_regression_secret_key_12345';
-process.env.ONESIGNAL_CUSTOMER_APP_ID = process.env.ONESIGNAL_CUSTOMER_APP_ID || 'test-cust-app';
-process.env.ONESIGNAL_CUSTOMER_REST_API_KEY = process.env.ONESIGNAL_CUSTOMER_REST_API_KEY || 'test-cust-key';
-process.env.ONESIGNAL_PARTNER_APP_ID = process.env.ONESIGNAL_PARTNER_APP_ID || 'test-partner-app';
-process.env.ONESIGNAL_PARTNER_REST_API_KEY = process.env.ONESIGNAL_PARTNER_REST_API_KEY || 'test-partner-key';
 
 const assert = require('assert');
 const fs = require('fs');
@@ -18,12 +14,13 @@ const Booking = require('./src/models/Booking');
 const CallSession = require('./src/models/CallSession');
 const Notification = require('./src/models/Notification');
 const NotificationOutbox = require('./src/models/NotificationOutbox');
-const oneSignalService = require('./src/services/oneSignalService');
+const fcmService = require('./src/services/fcmService');
 const {
   CALL_STATES,
   isTerminalCallState,
   canTransitionCallState,
   transitionCallSession,
+  terminateActiveBookingCalls,
 } = require('./src/callStateMachine');
 
 let passed = 0;
@@ -60,15 +57,29 @@ async function run() {
   const uri = mongod.getUri();
   process.env.MONGODB_URI = uri;
 
-  // Mock OneSignal transport to capture every outbound push payload
+  // Mock FCM transport to capture every outbound FCM HTTP v1 multicast payload
   const sentPushes = [];
   let forceTransientFailure = false;
-  oneSignalService.setTestOneSignalTransport(async (payload, appType) => {
+  fcmService.setTestFcmTransport(async (payload, appType) => {
     if (forceTransientFailure) {
-      return { success: false, status: 503, isTransient: true, error: 'Simulated 503' };
+      return {
+        successCount: 0,
+        failureCount: payload.tokens.length,
+        responses: payload.tokens.map(() => ({
+          success: false,
+          error: { code: 'messaging/server-unavailable', message: 'Simulated 503' },
+        })),
+      };
     }
     sentPushes.push({ appType, payload });
-    return { success: true, id: `os_reg_${sentPushes.length}`, recipients: 1 };
+    return {
+      successCount: payload.tokens.length,
+      failureCount: 0,
+      responses: payload.tokens.map((_, idx) => ({
+        success: true,
+        messageId: `projects/homestepin-bf3b8/messages/fcm_reg_${sentPushes.length}_${idx}`,
+      })),
+    };
   });
 
   await connectDb(uri);
@@ -87,7 +98,7 @@ async function run() {
       email: 'cust.reg@test.local',
       role: 'customer',
       passwordHash: 'hash',
-      pushSubscriptions: [{ subscriptionId: 'sub-cust-1', platform: 'android', appType: 'customer' }],
+      fcmTokens: [{ token: 'fcm-cust-reg-token-1', platform: 'android', appType: 'customer' }],
     });
     const partner = await User.create({
       customId: 'PART-REG-1',
@@ -96,7 +107,7 @@ async function run() {
       email: 'part.reg@test.local',
       role: 'worker',
       passwordHash: 'hash',
-      pushSubscriptions: [{ subscriptionId: 'sub-part-1', platform: 'android', appType: 'partner' }],
+      fcmTokens: [{ token: 'fcm-part-reg-token-1', platform: 'android', appType: 'partner' }],
     });
 
     const custToken = signAccess(customer);
@@ -133,8 +144,8 @@ async function run() {
     });
     await processOutboxQueue();
     check(
-      '1. Standard booking notification uses homestepin_jobs_v3 and sends once',
-      sentPushes.length === 1 && sentPushes[0].payload.existing_android_channel_id === 'homestepin_jobs_v3'
+      '1. Standard booking notification uses homestepin_jobs_v3 via direct FCM and sends once',
+      sentPushes.length === 1 && sentPushes[0].payload.android?.notification?.channelId === 'homestepin_jobs_v3'
     );
 
     // Duplicate eventId suppressed
@@ -161,8 +172,8 @@ async function run() {
     });
     await processOutboxQueue();
     check(
-      '3. Chat notification uses homestepin_messages_v2',
-      sentPushes.length === 1 && sentPushes[0].payload.existing_android_channel_id === 'homestepin_messages_v2'
+      '3. Chat notification uses homestepin_messages_v2 via direct FCM',
+      sentPushes.length === 1 && sentPushes[0].payload.android?.notification?.channelId === 'homestepin_messages_v2'
     );
 
     // Provider retry on transient 503
@@ -184,14 +195,14 @@ async function run() {
     await NotificationOutbox.updateOne({ _id: failedJob._id }, { $set: { nextRetryAt: new Date(Date.now() - 1000) } });
     await processOutboxQueue();
     const recoveredJob = await NotificationOutbox.findOne({ eventId: 'evt_retry_reg_1' });
-    check('5. Outbox retry delivers once after transient failure clears', recoveredJob && recoveredJob.status === 'DELIVERED' && sentPushes.length === 1);
+    check('5. Outbox retry reaches FCM provider acceptance once after transient failure clears', recoveredJob && recoveredJob.status === 'ACCEPTED' && sentPushes.length === 1);
 
     // Job offer helper channel consistency
     sentPushes.length = 0;
-    await oneSignalService.notifyJobOfferToWorkers([String(partner._id)], booking);
+    await fcmService.notifyJobOfferToWorkers([String(partner._id)], booking);
     check(
-      '6. notifyJobOfferToWorkers uses homestepin_jobs_v3',
-      sentPushes.length === 1 && sentPushes[0].payload.existing_android_channel_id === 'homestepin_jobs_v3'
+      '6. notifyJobOfferToWorkers uses homestepin_jobs_v3 via direct FCM',
+      sentPushes.length === 1 && sentPushes[0].payload.android?.notification?.channelId === 'homestepin_jobs_v3'
     );
 
     // ─── 2. CALL INITIATION & SINGLE INCOMING_CALL PUSH ──────────────────
@@ -202,13 +213,19 @@ async function run() {
     const call1Id = initCust.data?.callSession?.callSessionId;
     const incomingPushes1 = sentPushes.filter((p) => p.payload?.data?.type === 'INCOMING_CALL');
     check(
-      '7. Customer -> Partner call initiation creates CallSession & sends EXACTLY ONE INCOMING_CALL push on homestepin_calls_v3',
+      '7. Customer -> Partner call initiation creates CallSession & sends EXACTLY ONE data-only high-priority INCOMING_CALL FCM push',
       initCust.status === 200 &&
         Boolean(call1Id) &&
         incomingPushes1.length === 1 &&
-        incomingPushes1[0].payload.existing_android_channel_id === 'homestepin_calls_v3' &&
+        incomingPushes1[0].payload.android?.priority === 'high' &&
+        !incomingPushes1[0].payload.notification &&
         incomingPushes1[0].appType === 'partner',
-      `status=${initCust.status} err=${JSON.stringify(initCust.data)} pushes=${incomingPushes1.length}, channel=${incomingPushes1[0]?.payload?.existing_android_channel_id}`
+      `status=${initCust.status} pushes=${incomingPushes1.length}`
+    );
+    check(
+      '7a. Incoming-call outbox dispatch uses FCM only and cannot invoke OneSignal',
+      incomingPushes1.length === 1 && incomingPushes1[0].appType === 'partner' &&
+        !/oneSignalService\s*\.|sendNotificationToUser\s*\(/i.test(fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8'))
     );
 
     // ─── 3. SIMULTANEOUS ANSWER VS DECLINE RACE & TIMEOUT SAFETY ─────────
@@ -252,17 +269,17 @@ async function run() {
     const dupAccept = await httpJson(baseUrl, 'POST', `/api/bookings/${booking.customId}/call/${callTimeoutTest.callSessionId}/accept`, custToken);
     check('10. Duplicate Accept is idempotent (200 CALL_CONNECTED)', dupAccept.status === 200 && dupAccept.data?.status === 'CALL_CONNECTED');
 
-    // End call sends silent CALL_DISMISS (no visible headings/contents)
+    // End call sends silent data-only CALL_DISMISS (no notification payload)
     sentPushes.length = 0;
     const endRes = await httpJson(baseUrl, 'POST', `/api/bookings/${booking.customId}/call/${callTimeoutTest.callSessionId}/end`, custToken, { reason: 'normal' });
     await new Promise((r) => setTimeout(r, 150));
     const dismissPushes = sentPushes.filter((p) => p.payload?.data?.type === 'CALL_DISMISS');
     check(
-      '11. Ending call transitions to CALL_ENDED and dispatches silent CALL_DISMISS',
+      '11. Ending call transitions to CALL_ENDED and dispatches silent data-only CALL_DISMISS FCM push',
       endRes.status === 200 &&
         endRes.data?.status === 'CALL_ENDED' &&
         dismissPushes.length >= 1 &&
-        dismissPushes.every((p) => p.payload.content_available === true && !p.payload.headings && !p.payload.contents)
+        dismissPushes.every((p) => !p.payload.notification && p.payload.android?.priority === 'high')
     );
 
     // Accepting or declining after terminal state cannot revive call
@@ -286,23 +303,63 @@ async function run() {
 
     // ─── 4. STRUCTURAL & REGRESSION PROTECTION CHECKS (BOTH MOBILE APPS) ─
     const repoRoot = path.resolve(__dirname, '..');
+    const serverSrc = fs.readFileSync(path.join(repoRoot, 'backend/server.js'), 'utf8');
+    check(
+      '14. backend/server.js has zero direct CallSession.findOneAndUpdate/updateMany/session.save outside callStateMachine',
+      !/CallSession\.(findOneAndUpdate|updateMany)|session\.save\(/.test(serverSrc)
+    );
+    check('15. Legacy backend/src/notify.js & oneSignalService.js removed', !fs.existsSync(path.join(repoRoot, 'backend/src/notify.js')) && !fs.existsSync(path.join(repoRoot, 'backend/src/services/oneSignalService.js')));
+    const fcmSvcJs = fs.readFileSync(path.join(repoRoot, 'backend/src/services/fcmService.js'), 'utf8');
+    check(
+      '16. fcmService.js uses homestepin_calls_v3 and homestepin_jobs_v3',
+      !fcmSvcJs.includes('homestepin_calls_v2') && !fcmSvcJs.includes('homestepin_jobs_v2')
+    );
+
+    // Test terminateActiveBookingCalls helper
+    const supCall = await CallSession.create({
+      callSessionId: `CALL-SUPERSEDE-${Date.now()}`,
+      bookingId: booking.customId,
+      callerId: String(customer._id),
+      callerName: customer.name,
+      callerRole: 'customer',
+      receiverId: String(partner._id),
+      receiverName: partner.name,
+      receiverRole: 'worker',
+      status: 'CALL_RINGING',
+    });
+    await terminateActiveBookingCalls(CallSession, booking.customId, 'superseded');
+    const supAfter = await CallSession.findOne({ callSessionId: supCall.callSessionId }).lean();
+    check('17. terminateActiveBookingCalls transitions active call to CALL_ENDED', supAfter && supAfter.status === 'CALL_ENDED');
+
     for (const appDir of ['customer-mobile', 'worker-mobile']) {
       const ringtoneMgrPath = path.join(repoRoot, appDir, 'android/app/src/main/java/com/mobile/CallRingtoneManager.kt');
       const incomingHelperPath = path.join(repoRoot, appDir, 'android/app/src/main/java/com/mobile/IncomingCallHelper.kt');
       const fcmSvcPath = path.join(repoRoot, appDir, 'android/app/src/main/java/com/mobile/HomeStepInFirebaseMessagingService.kt');
       const receiverPath = path.join(repoRoot, appDir, 'android/app/src/main/java/com/mobile/CallActionReceiver.kt');
+      const modulePath = path.join(repoRoot, appDir, 'android/app/src/main/java/com/mobile/HomeStepInNotificationModule.kt');
       const callModalPath = path.join(repoRoot, appDir, 'src/components/CallModal.tsx');
+      const notifSvcPath = path.join(repoRoot, appDir, 'src/services/notificationService.ts');
+      const pkgPath = path.join(repoRoot, appDir, 'package.json');
 
-      check(`14. ${appDir}: CallRingtoneManager.kt exists`, fs.existsSync(ringtoneMgrPath));
+      check(`18. ${appDir}: CallRingtoneManager.kt exists`, fs.existsSync(ringtoneMgrPath));
       const helperSrc = fs.readFileSync(incomingHelperPath, 'utf8');
-      check(`15. ${appDir}: Notification.FLAG_INSISTENT removed from IncomingCallHelper.kt`, !helperSrc.includes('Notification.FLAG_INSISTENT'));
+      check(`19. ${appDir}: Notification.FLAG_INSISTENT removed from IncomingCallHelper.kt`, !helperSrc.includes('Notification.FLAG_INSISTENT'));
       const fcmSrc = fs.readFileSync(fcmSvcPath, 'utf8');
-      check(`16. ${appDir}: HomeStepInFirebaseMessagingService.kt parses OneSignal custom.a`, fcmSrc.includes('extractEffectiveData'));
+      check(`20. ${appDir}: HomeStepInFirebaseMessagingService.kt handles onMessageReceived & onNewToken`, fcmSrc.includes('onNewToken') && fcmSrc.includes('INCOMING_CALL'));
       const recSrc = fs.readFileSync(receiverPath, 'utf8');
-      check(`17. ${appDir}: CallActionReceiver.kt sends Authorization Bearer header`, recSrc.includes('Authorization'));
+      check(`21. ${appDir}: CallActionReceiver.kt sends Authorization Bearer header`, recSrc.includes('Authorization'));
+      const modSrc = fs.readFileSync(modulePath, 'utf8');
+      check(`22. ${appDir}: HomeStepInNotificationModule initializes homestepin_calls_v3 at startup`, modSrc.includes('IncomingCallHelper.ensureCallChannel(reactContext)'));
       const modalSrc = fs.readFileSync(callModalPath, 'utf8');
-      check(`18. ${appDir}: CallModal.tsx guards startCallAudio behind !incomingSession.autoAccept`, modalSrc.includes('!incomingSession.autoAccept'));
+      check(`23. ${appDir}: CallModal.tsx guards startCallAudio behind !incomingSession.autoAccept`, modalSrc.includes('!incomingSession.autoAccept'));
+      const notifSrc = fs.readFileSync(notifSvcPath, 'utf8');
+      check(`24. ${appDir}: notificationService.ts uses direct FCM (no react-native-onesignal) & lastRegisteredKey`, !notifSrc.includes('react-native-onesignal') && notifSrc.includes('lastRegisteredKey'));
+      const pkgSrc = fs.readFileSync(pkgPath, 'utf8');
+      check(`25. ${appDir}: package.json has no react-native-onesignal`, !pkgSrc.includes('react-native-onesignal'));
     }
+
+    const dashSrc = fs.readFileSync(path.join(repoRoot, 'worker-mobile/src/screens/worker/DashboardScreen.tsx'), 'utf8');
+    check('26. worker-mobile: DashboardScreen does not redundantly call registerDeviceToken', !dashSrc.includes('registerDeviceToken'));
 
     console.log(`\nMASTER REGRESSION SUMMARY: ${passed} passed, ${failed} failed`);
     if (failed > 0) process.exitCode = 1;
