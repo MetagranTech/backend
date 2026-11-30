@@ -15906,6 +15906,14 @@ async function startServer() {
       console.warn('[Resend Service Warning] RESEND_API_KEY is missing or invalid. Customer email OTP will require RESEND_API_KEY.');
     }
 
+    fcmService.initFcmApp();
+    const fcmStartupStatus = fcmService.getFcmStatus();
+    if (fcmStartupStatus.initialized) {
+      console.log(`[FCM Service] Ready at startup (project: ${fcmStartupStatus.expectedProjectId}, app: ${fcmStartupStatus.appName})`);
+    } else {
+      console.warn(`[FCM Service Warning] Not initialized at startup: ${fcmStartupStatus.error || 'missing FCM credentials'}`);
+    }
+
     setupWebSocketServer(server);
 
     server.on('error', err => {

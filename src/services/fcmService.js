@@ -125,6 +125,9 @@ function getFcmStatus() {
     config.fcmServiceAccountJson ||
     (config.fcmProjectId && config.fcmClientEmail && config.fcmPrivateKey)
   );
+  if (credsConfigured && !fcmApp && process.env.NODE_ENV !== 'test') {
+    initFcmApp();
+  }
   return {
     appName: FCM_APP_NAME,
     expectedProjectId: EXPECTED_PROJECT_ID,
