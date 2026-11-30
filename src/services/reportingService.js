@@ -4,6 +4,15 @@ const User = require('../models/User');
 const Service = require('../models/Service');
 const { BOOKING_STATES, normalizeState } = require('../bookingStates');
 
+function escapeRegexLocal(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function safeSearchRegex(val, anchored = false) {
+  const clean = escapeRegexLocal(String(val || '').trim().slice(0, 100));
+  return new RegExp(anchored ? `^${clean}$` : clean, 'i');
+}
+
 /**
  * Calculates start and end Date boundaries for reporting periods.
  * - 1 Week: previous 7 calendar days, including today.
@@ -606,7 +615,7 @@ async function getWorkerReport(startDate, endDate) {
       phone: w.phone || '—',
       services: w.services || [],
       online: Boolean(w.online),
-      ratingAvg: typeof w.ratingAvg === 'number' ? w.ratingAvg : 4.9,
+      ratingAvg: typeof w.ratingAvg === 'number' ? w.ratingAvg : null,
       assignments: 0,
       completedJobs: 0,
       cancellations: 0,
@@ -743,12 +752,12 @@ async function getBookingReport(filters = {}, page = 1, limit = 50) {
     } else if (['CANCELLED', 'REJECTED', 'DECLINED', 'EXPIRED'].includes(s)) {
       query.status = { $in: ['CANCELLED', 'REJECTED', 'DECLINED', 'EXPIRED', 'Cancelled'] };
     } else {
-      query.status = new RegExp(`^${status}$`, 'i');
+      query.status = safeSearchRegex(status, true);
     }
   }
 
   if (service && service !== 'all') {
-    query.service = new RegExp(`^${service}$`, 'i');
+    query.service = safeSearchRegex(service, true);
   }
 
   if (workerId && workerId !== 'all') {
@@ -760,18 +769,18 @@ async function getBookingReport(filters = {}, page = 1, limit = 50) {
   }
 
   if (paymentStatus && paymentStatus !== 'all') {
-    query.paymentStatus = new RegExp(`^${paymentStatus}$`, 'i');
+    query.paymentStatus = safeSearchRegex(paymentStatus, true);
   }
 
   if (search) {
-    const q = String(search).trim();
+    const rx = safeSearchRegex(search);
     query.$or = [
-      { customId: new RegExp(q, 'i') },
-      { customerName: new RegExp(q, 'i') },
-      { customerPhone: new RegExp(q, 'i') },
-      { service: new RegExp(q, 'i') },
-      { providerName: new RegExp(q, 'i') },
-      { address: new RegExp(q, 'i') },
+      { customId: rx },
+      { customerName: rx },
+      { customerPhone: rx },
+      { service: rx },
+      { providerName: rx },
+      { address: rx },
     ];
   }
 
@@ -849,16 +858,16 @@ async function getPaymentReport(filters = {}, page = 1, limit = 50) {
   }
 
   if (paymentStatus && paymentStatus !== 'all') {
-    paymentQuery.status = new RegExp(`^${paymentStatus}$`, 'i');
+    paymentQuery.status = safeSearchRegex(paymentStatus, true);
   }
 
   if (search) {
-    const q = String(search).trim();
+    const rx = safeSearchRegex(search);
     paymentQuery.$or = [
-      { customId: new RegExp(q, 'i') },
-      { orderId: new RegExp(q, 'i') },
-      { bookingId: new RegExp(q, 'i') },
-      { customerId: new RegExp(q, 'i') },
+      { customId: rx },
+      { orderId: rx },
+      { bookingId: rx },
+      { customerId: rx },
     ];
   }
 

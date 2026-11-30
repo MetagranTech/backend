@@ -266,7 +266,7 @@ async function sendNotificationToUser(userId, { title, body, data = {}, sound = 
 
   const isChatMessage = data?.type === 'CHAT_MESSAGE' || data?.type === 'chat_message';
   const isIncomingCall = data?.type === 'INCOMING_CALL' || data?.type === 'incoming_call';
-  const channelId = isChatMessage ? 'homestepin_messages_v2' : 'homestepin_jobs_v2';
+  const channelId = isChatMessage ? 'homestepin_messages_v2' : 'homestepin_jobs_v3';
 
   const externalIds = new Set([String(userId)]);
   let userSubscriptions = [];
@@ -326,9 +326,12 @@ async function sendNotificationToUser(userId, { title, body, data = {}, sound = 
       ...data,
       correlationId,
     },
+    idempotency_key: correlationId,
+    collapse_id: correlationId,
     ios_sound: sound,
     existing_android_channel_id: channelId,
-    priority: isIncomingCall || data?.priority === 'CRITICAL' ? 10 : 5,
+    priority: 10,
+    ttl: isIncomingCall ? 40 : 86400,
   }, appType);
 
   // 2. Safe Fallback: If alias dispatch produced 0 recipients, fall back to validated active subscription IDs
@@ -342,11 +345,14 @@ async function sendNotificationToUser(userId, { title, body, data = {}, sound = 
       contents: { en: body },
       data: {
         ...data,
-        correlationId: `${correlationId}_sub_fallback`,
+        correlationId,
       },
+      idempotency_key: `${correlationId}_sub_fallback`,
+      collapse_id: correlationId,
       ios_sound: sound,
       existing_android_channel_id: channelId,
-      priority: isIncomingCall || data?.priority === 'CRITICAL' ? 10 : 5,
+      priority: 10,
+      ttl: isIncomingCall ? 40 : 86400,
     }, appType);
 
     if (fallbackResult.success && fallbackResult.recipients > 0) {

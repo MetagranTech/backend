@@ -1065,25 +1065,34 @@ function setupWebSocketServer(httpServer) {
 
           console.log(`[CALL_SIGNALING] callId=${callSession.callSessionId} action=initiate caller=${user.sub} receiver=${receiverId} bookingId=${booking.customId || booking.id}`);
 
-          // Timeout if unanswered after 35s
+          // Timeout if unanswered after 35s (atomic: never overwrites an answered/connected call)
           setTimeout(async () => {
             try {
-              const pendingSession = await CallSession.findOne({ callSessionId: callSession.callSessionId });
-              if (pendingSession && pendingSession.status === 'CALL_RINGING') {
-                pendingSession.status = 'MISSED';
-                pendingSession.endedAt = new Date();
-                pendingSession.durationSeconds = 0;
-                pendingSession.endReason = 'missed';
-                await pendingSession.save();
-                console.log(`[CALL_SIGNALING] callId=${pendingSession.callSessionId} action=missed_timeout`);
+              const timedOutSession = await CallSession.findOneAndUpdate(
+                {
+                  callSessionId: callSession.callSessionId,
+                  status: { $in: ['CALL_INITIATED', 'CALL_RINGING'] },
+                },
+                {
+                  $set: {
+                    status: 'MISSED',
+                    endedAt: new Date(),
+                    durationSeconds: 0,
+                    endReason: 'missed',
+                  },
+                },
+                { returnDocument: 'after' }
+              );
+              if (timedOutSession) {
+                console.log(`[CALL_STATE] callId=${timedOutSession.callSessionId} event=ring_timeout prevState=CALL_RINGING nextState=MISSED reason=unanswered_35s`);
 
                 // Suppress any pending ringing push notification
                 NotificationOutbox.updateMany(
                   {
                     channel: 'PUSH',
                     $or: [
-                      { 'payload.metadata.callSessionId': pendingSession.callSessionId },
-                      { notificationId: `call_init_${pendingSession.callSessionId}` }
+                      { 'payload.metadata.callSessionId': timedOutSession.callSessionId },
+                      { notificationId: `call_init_${timedOutSession.callSessionId}` }
                     ],
                     status: { $in: ['PENDING', 'PROCESSING', 'FAILED'] },
                   },
@@ -1092,15 +1101,15 @@ function setupWebSocketServer(httpServer) {
 
                 const missedPayload = {
                   type: 'call_ended',
-                  callSessionId: pendingSession.callSessionId,
-                  bookingId: pendingSession.bookingId,
+                  callSessionId: timedOutSession.callSessionId,
+                  bookingId: timedOutSession.bookingId,
                   status: 'MISSED',
                   durationSeconds: 0,
                   reason: 'missed',
                 };
-                broadcastToRoom(pendingSession.bookingId, missedPayload);
-                broadcastToRoom(`user_${pendingSession.callerId}`, missedPayload);
-                broadcastToRoom(`user_${pendingSession.receiverId}`, missedPayload);
+                broadcastToRoom(timedOutSession.bookingId, missedPayload);
+                broadcastToRoom(`user_${timedOutSession.callerId}`, missedPayload);
+                broadcastToRoom(`user_${timedOutSession.receiverId}`, missedPayload);
               }
             } catch (e) {}
           }, 35000);
@@ -1214,10 +1223,24 @@ function setupWebSocketServer(httpServer) {
               return;
             }
 
-            session.status = 'CALL_CONNECTED';
-            session.connectedAt = new Date();
-            await session.save();
-            console.log(`[CALL_SIGNALING] callId=${session.callSessionId} action=accept user=${user.sub}`);
+            const prevState = session.status;
+            const acceptedSession = await CallSession.findOneAndUpdate(
+              {
+                callSessionId: session.callSessionId,
+                status: { $in: ['CALL_INITIATED', 'CALL_RINGING'] },
+              },
+              {
+                $set: {
+                  status: 'CALL_CONNECTED',
+                  connectedAt: new Date(),
+                },
+              },
+              { returnDocument: 'after' }
+            );
+            if (!acceptedSession) {
+              return;
+            }
+            console.log(`[CALL_STATE] callId=${acceptedSession.callSessionId} event=ws_call_accept prevState=${prevState} nextState=CALL_CONNECTED reason=receiver_answered user=${user.sub}`);
 
             // Suppress any remaining ringing push notification
             NotificationOutbox.updateMany(
@@ -1579,6 +1602,14 @@ function createRateLimiter(maxRequests = 100, windowMs = 60000) {
 const authRateLimiter = createRateLimiter(process.env.AUTH_RATE_LIMIT ? parseInt(process.env.AUTH_RATE_LIMIT, 10) : 30, 60000);
 const generalRateLimiter = createRateLimiter(1000, 60000);
 
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  next();
+});
 app.use(generalRateLimiter);
 app.use(
   cors({
@@ -1679,6 +1710,12 @@ async function createAndDispatchNotification({
 }) {
   if (!recipientId || !type || !title) return null;
 
+  const resolvedEventId = eventId || `evt_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const enrichedMetadata = {
+    ...(metadata && typeof metadata === 'object' ? metadata : {}),
+    eventId: resolvedEventId,
+  };
+
   // 1. Idempotency Check: Prevent duplicate notifications for same eventId + recipientId + type
   if (eventId) {
     const existing = await Notification.findOne({
@@ -1689,20 +1726,29 @@ async function createAndDispatchNotification({
     if (existing) return existing;
   }
 
-  // 2. Create persistent notification record in MongoDB
-  const notif = await Notification.create({
-    notificationId: `notif_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-    recipientId,
-    eventId: eventId || `evt_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-    type,
-    priority,
-    title,
-    body,
-    bookingId,
-    deepLink: deepLink || (bookingId ? `homestepin://bookings/${bookingId}` : null),
-    metadata,
-    read: false,
-  });
+  // 2. Create persistent notification record in MongoDB (concurrency-safe via unique index)
+  let notif;
+  try {
+    notif = await Notification.create({
+      notificationId: `notif_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      recipientId,
+      eventId: resolvedEventId,
+      type,
+      priority,
+      title,
+      body,
+      bookingId,
+      deepLink: deepLink || (bookingId ? `homestepin://bookings/${bookingId}` : null),
+      metadata: enrichedMetadata,
+      read: false,
+    });
+  } catch (createErr) {
+    if (createErr && createErr.code === 11000 && eventId) {
+      const existing = await Notification.findOne({ eventId, recipientId, type });
+      if (existing) return existing;
+    }
+    throw createErr;
+  }
 
   // 2b. Durable Persisted Outbox for Guaranteed Push/Worker Delivery
   try {
@@ -1721,11 +1767,11 @@ async function createAndDispatchNotification({
       body,
       deepLink: notif.deepLink,
       bookingId,
-      metadata,
+      metadata: enrichedMetadata,
       sound: isAppSoundsEnabled ? 'homestepin_notification.wav' : null,
       android: {
         channelId: isAppSoundsEnabled
-          ? (type === 'CHAT_MESSAGE' ? 'homestepin_messages_v2' : 'homestepin_jobs_v2')
+          ? (type === 'CHAT_MESSAGE' ? 'homestepin_messages_v2' : 'homestepin_jobs_v3')
           : (type === 'CHAT_MESSAGE' ? 'homestepin_messages_silent' : 'homestepin_jobs_silent'),
         sound: isAppSoundsEnabled ? (type === 'CHAT_MESSAGE' ? 'homestepin_message' : 'homestepin_notification') : null,
       },
@@ -1738,15 +1784,22 @@ async function createAndDispatchNotification({
       },
     };
 
-    await NotificationOutbox.create({
-      outboxId: `ob_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      notificationId: notif.notificationId,
-      recipientId,
-      type,
-      channel: 'PUSH',
-      payload: pushPayload,
-      status: 'PENDING',
-    });
+    await NotificationOutbox.findOneAndUpdate(
+      { notificationId: notif.notificationId, channel: 'PUSH' },
+      {
+        $setOnInsert: {
+          outboxId: `ob_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          notificationId: notif.notificationId,
+          eventId: notif.eventId,
+          recipientId,
+          type,
+          channel: 'PUSH',
+          payload: pushPayload,
+          status: 'PENDING',
+        },
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
     setImmediate(processOutboxQueue);
   } catch (outboxErr) {
     console.warn('[Outbox Queue Warning]: Direct outbox creation error, scheduled for reconciler sweep:', outboxErr.message);
@@ -1944,13 +1997,14 @@ async function processOutboxQueue() {
           }
         }
 
-        // Provider dispatch via OneSignal REST API
+        // Provider dispatch exclusively via OneSignal REST API
         if (job.channel === 'PUSH') {
           const pushPayload = job.payload || {};
           const recipientId = job.recipientId;
           const notificationData = {
             type: job.type,
             notificationId: job.notificationId,
+            eventId: job.eventId || pushPayload.metadata?.eventId || persistentNotif?.eventId || null,
             bookingId: pushPayload.bookingId ? String(pushPayload.bookingId) : null,
             deepLink: pushPayload.deepLink || null,
             ...(pushPayload.metadata || {}),
@@ -1977,8 +2031,7 @@ async function processOutboxQueue() {
             new Promise((_, reject) => setTimeout(() => reject(new Error('OneSignal provider dispatch timed out (10s)')), 10000)),
           ]);
 
-          // Verification of Provider Acceptance:
-          // Must have success: true, a valid provider message id, and confirmed device recipients > 0
+          // Verification of OneSignal Provider Acceptance with recipients > 0
           if (!dispatchResult || !dispatchResult.success || !dispatchResult.id || dispatchResult.recipients === 0) {
             const failureReason = dispatchResult?.error || (dispatchResult?.recipients === 0 ? 'OneSignal provider matched 0 device recipients (unregistered or unmapped alias)' : (dispatchResult?.reason || 'OneSignal provider rejected request'));
             const isPermanent = Boolean(dispatchResult?.isPermanent || dispatchResult?.skipped);
@@ -1988,8 +2041,8 @@ async function processOutboxQueue() {
             throw err;
           }
 
-          // Complete delivery ONLY upon confirmed provider acceptance WITH RECIPIENTS > 0
-          console.log(`[OUTBOX_RESULT] notificationId=${job.notificationId} status=DELIVERED providerMessageId=${dispatchResult.id} recipients=${dispatchResult.recipients}`);
+          // Complete delivery ONLY upon confirmed OneSignal acceptance WITH RECIPIENTS > 0
+          console.log(`[OUTBOX_RESULT] notificationId=${job.notificationId} status=DELIVERED provider=onesignal providerMessageId=${dispatchResult.id} recipients=${dispatchResult.recipients}`);
           const deliveryResult = await NotificationOutbox.updateOne(
             { _id: job._id, lockedBy: OUTBOX_WORKER_ID, status: 'PROCESSING' },
             {
@@ -1998,6 +2051,7 @@ async function processOutboxQueue() {
                 deliveredAt: new Date(),
                 providerMessageId: String(dispatchResult.id),
                 providerResponse: {
+                  provider: 'onesignal',
                   id: dispatchResult.id,
                   recipients: dispatchResult.recipients,
                   targetedBy: dispatchResult.targetedBy || 'aliases',
@@ -2103,7 +2157,7 @@ async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode 
         itSrv = await Service.findOne({
           $or: [
             { customId: it.serviceId },
-            { name: new RegExp(`^${it.serviceName || it.name}$`, 'i') },
+            { name: new RegExp(`^${escapeRegex(String(it.serviceName || it.name || '').trim().slice(0, 100))}$`, 'i') },
             { _id: /^[0-9a-fA-F]{24}$/.test(it.serviceId || '') ? it.serviceId : null },
           ].filter(Boolean),
         });
@@ -2143,7 +2197,7 @@ async function calculateAuthoritativePrice(serviceName, addOns = [], couponCode 
     let serviceObj = await getCachedService(serviceName);
     if (!serviceObj) {
       serviceObj = await Service.findOne({
-        $or: [{ name: new RegExp(`^${serviceName}$`, 'i') }, { customId: serviceName }],
+        $or: [{ name: new RegExp(`^${escapeRegex(String(serviceName || '').trim().slice(0, 100))}$`, 'i') }, { customId: serviceName }],
       });
     }
 
@@ -2377,7 +2431,7 @@ async function authRequired(req, res, next) {
       conditions.push({ customId: payload.customId });
     }
 
-    const user = await User.findOne({ $or: conditions }).select('_id customId role status email isSystemSuperAdmin adminRole name');
+    const user = await User.findOne({ $or: conditions }).select('_id customId role status email isSystemSuperAdmin adminRole name tokenVersion');
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -2393,6 +2447,15 @@ async function authRequired(req, res, next) {
         code: 'ACCOUNT_BLOCKED',
         message: 'Your account has been deactivated or suspended.',
         error: 'Your account has been deactivated or suspended.',
+      });
+    }
+
+    const tokenTv = payload.tv !== undefined ? payload.tv : payload.tokenVersion;
+    if (typeof user.tokenVersion === 'number' && typeof tokenTv === 'number' && tokenTv !== user.tokenVersion) {
+      return res.status(401).json({
+        success: false,
+        code: 'TOKEN_REVOKED',
+        error: 'Session has been invalidated. Please log in again.',
       });
     }
 
@@ -2840,8 +2903,8 @@ function formatCustomerAddress(addrObj) {
 app.post('/api/auth/login', authRateLimiter, async (req, res) => {
   const identifier = req.body.identifier || req.body.email || req.body.phone;
   const password = req.body.password;
-  if (!identifier || !password) {
-    return res.status(400).json({ error: 'Identifier (Email/Phone/ID) and password are required.' });
+  if (!identifier || !password || typeof identifier !== 'string' || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Valid string identifier (Email/Phone/ID) and password are required.' });
   }
 
   const rawId = String(identifier).trim();
@@ -2899,7 +2962,7 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     // Match admin by username case-insensitively
     orQueries.push({
       role: 'admin',
-      username: { $regex: new RegExp(`^${cleanId}$`, 'i') },
+      username: { $regex: new RegExp(`^${escaped}$`, 'i') },
     });
   }
 
@@ -3008,10 +3071,14 @@ app.post(['/api/auth/refresh', '/api/auth/refresh-token'], async (req, res) => {
     try {
       payload = jwt.verify(token, JWT_SECRET);
     } catch (err) {
-      if (err && err.name === 'TokenExpiredError') {
-        return res.status(401).json({ error: 'Refresh token expired.', code: 'TOKEN_EXPIRED' });
+      try {
+        payload = verifyRefresh(token);
+      } catch (err2) {
+        if (err && err.name === 'TokenExpiredError') {
+          return res.status(401).json({ error: 'Refresh token expired.', code: 'TOKEN_EXPIRED' });
+        }
+        return res.status(401).json({ error: 'Invalid refresh token.', code: 'INVALID_TOKEN' });
       }
-      return res.status(401).json({ error: 'Invalid refresh token.', code: 'INVALID_TOKEN' });
     }
 
     const userId = payload.sub || payload.id || payload._id;
@@ -3049,6 +3116,15 @@ app.post(['/api/auth/refresh', '/api/auth/refresh-token'], async (req, res) => {
         code: 'ACCOUNT_BLOCKED',
         message: 'Your account has been deactivated or suspended.',
         error: 'Your account has been deactivated or suspended.',
+      });
+    }
+
+    const tokenTv = payload.tv !== undefined ? payload.tv : payload.tokenVersion;
+    if (typeof user.tokenVersion === 'number' && typeof tokenTv === 'number' && tokenTv !== user.tokenVersion) {
+      return res.status(401).json({
+        success: false,
+        code: 'TOKEN_REVOKED',
+        error: 'Session has been invalidated. Please log in again.',
       });
     }
 
@@ -4185,8 +4261,12 @@ app.get('/api/services', async (req, res) => {
     is_visible: { $ne: false },
   }).sort({ displayOrder: 1, createdAt: 1 }).lean();
 
+  const ratingsMap = await computeAuthoritativeServiceRatingsMap(services);
+
   const formatted = {
-    services: services.map(s => ({
+    services: services.map(s => {
+      const stats = ratingsMap.get(s._id.toString()) || { ratingAvg: null, ratingCount: 0 };
+      return {
       _id: s._id.toString(),
       id: s.customId || s.slug || s._id.toString(),
       customId: s.customId,
@@ -4214,10 +4294,10 @@ app.get('/api/services', async (req, res) => {
       featured: Boolean(s.featured),
       duration: s.duration,
       durationMinutes: s.durationMinutes || 45,
-      rating: typeof s.ratingAvg === 'number' ? s.ratingAvg : null,
-      ratingAvg: typeof s.ratingAvg === 'number' ? s.ratingAvg : null,
-      ratingCount: typeof s.ratingCount === 'number' ? s.ratingCount : 0,
-      reviewsCount: typeof s.ratingCount === 'number' ? s.ratingCount : 0,
+      rating: stats.ratingAvg,
+      ratingAvg: stats.ratingAvg,
+      ratingCount: stats.ratingCount,
+      reviewsCount: stats.ratingCount,
       description: s.description,
       detailedDescription: s.detailedDescription || s.description,
       highlights: s.highlights || [],
@@ -4232,7 +4312,8 @@ app.get('/api/services', async (req, res) => {
       createdAt: s.createdAt || new Date().toISOString(),
       updatedAt: s.updatedAt || s.createdAt || new Date().toISOString(),
       version: typeof s.__v === 'number' ? s.__v : 1,
-    })),
+    };
+    }),
   };
 
   catalogCache.services = formatted;
@@ -5594,22 +5675,11 @@ app.get(['/api/coupons', '/api/coupons/available'], async (req, res) => {
   return res.json(result);
 });
 
-app.post('/api/coupons/validate', async (req, res) => {
+app.post('/api/coupons/validate', optionalAuth, async (req, res) => {
   const { code, service, category, amount, orderAmount } = req.body;
   if (!code) return res.status(400).json({ valid: false, error: 'Coupon code is required.', message: 'Coupon code is required.' });
 
-  let requestingCustomerId = null;
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    try {
-      const payload = jwt.verify(authHeader.slice(7), JWT_SECRET);
-      requestingCustomerId = payload.sub || payload.id;
-    } catch {}
-  }
-  if (!requestingCustomerId && (req.body.customerId || req.body.userId || req.query.customerId || req.query.userId)) {
-    requestingCustomerId = req.body.customerId || req.body.userId || req.query.customerId || req.query.userId;
-  }
-
+  const requestingCustomerId = req.auth?.sub || null;
   const subtotal = parseInt(String(orderAmount || amount || 0).replace(/[^0-9]/g, ''), 10) || 0;
 
   const result = await couponService.validateCouponCode({
@@ -5627,30 +5697,11 @@ app.post('/api/coupons/validate', async (req, res) => {
   return res.json(result);
 });
 
-app.post(['/api/coupons/apply', '/api/coupons/reserve'], async (req, res) => {
+app.post(['/api/coupons/apply', '/api/coupons/reserve'], authRequired, async (req, res) => {
   const { code, service, category, amount, orderAmount, reservationTtlMinutes } = req.body;
   if (!code) return res.status(400).json({ error: 'Coupon code is required.', message: 'Coupon code is required.' });
 
-  let requestingCustomerId = null;
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    try {
-      const payload = jwt.verify(authHeader.slice(7), JWT_SECRET);
-      requestingCustomerId = payload.sub || payload.id;
-    } catch {}
-  }
-  if (!requestingCustomerId && (req.body.customerId || req.body.userId)) {
-    requestingCustomerId = req.body.customerId || req.body.userId;
-  }
-
-  if (!requestingCustomerId) {
-    return res.status(401).json({
-      error: 'Please log in to apply this coupon.',
-      message: 'Please log in to apply this coupon.',
-      code: 'AUTH_REQUIRED',
-    });
-  }
-
+  const requestingCustomerId = req.auth.sub;
   const subtotal = parseInt(String(orderAmount || amount || 0).replace(/[^0-9]/g, ''), 10) || 0;
 
   try {
@@ -5672,19 +5723,9 @@ app.post(['/api/coupons/apply', '/api/coupons/reserve'], async (req, res) => {
   }
 });
 
-app.post('/api/coupons/remove', async (req, res) => {
+app.post('/api/coupons/remove', authRequired, async (req, res) => {
   const { reservationId, code } = req.body;
-  let requestingCustomerId = null;
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    try {
-      const payload = jwt.verify(authHeader.slice(7), JWT_SECRET);
-      requestingCustomerId = payload.sub || payload.id;
-    } catch {}
-  }
-  if (!requestingCustomerId && (req.body.customerId || req.body.userId)) {
-    requestingCustomerId = req.body.customerId || req.body.userId;
-  }
+  const requestingCustomerId = req.auth.sub;
 
   try {
     const result = await couponService.releaseCouponReservation({
@@ -5701,23 +5742,8 @@ app.post('/api/coupons/remove', async (req, res) => {
   }
 });
 
-app.get('/api/coupons/my-redemptions', async (req, res) => {
-  let requestingCustomerId = null;
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    try {
-      const payload = jwt.verify(authHeader.slice(7), JWT_SECRET);
-      requestingCustomerId = payload.sub || payload.id;
-    } catch {}
-  }
-  if (!requestingCustomerId && (req.query.customerId || req.query.userId)) {
-    requestingCustomerId = req.query.customerId || req.query.userId;
-  }
-
-  if (!requestingCustomerId) {
-    return res.status(401).json({ error: 'Authentication required.', code: 'AUTH_REQUIRED' });
-  }
-
+app.get('/api/coupons/my-redemptions', authRequired, async (req, res) => {
+  const requestingCustomerId = req.auth.sub;
   const redemptions = await couponService.getCustomerRedemptions(requestingCustomerId);
   return res.json({ success: true, redemptions });
 });
@@ -5748,7 +5774,7 @@ app.get('/api/availability/slots', async (req, res) => {
   // Check booked counts on this date
   const bookedSlots = await Booking.find({
     service,
-    date: { $regex: new RegExp(targetDateStr, 'i') },
+    date: { $regex: new RegExp(escapeRegex(String(targetDateStr).trim().slice(0, 32)), 'i') },
     status: { $nin: ['CANCELLED', 'REJECTED'] },
   }).lean();
 
@@ -6520,7 +6546,7 @@ async function handleCreateBooking(req, res) {
     if (!srvRecord) {
       srvRecord = await Service.findOne({
         $or: [
-          { name: new RegExp(`^${service}$`, 'i') },
+          { name: new RegExp(`^${escapeRegex(String(service || '').trim().slice(0, 100))}$`, 'i') },
           { customId: service },
           { customId: req.body.serviceId },
           { _id: /^[0-9a-fA-F]{24}$/.test(req.body.serviceId || '') ? req.body.serviceId : null },
@@ -7020,64 +7046,24 @@ async function handleCreateBooking(req, res) {
     }
 
     if (outboxBatch.length > 0) {
-      // Idempotent insertion of durable outbox records
+      // Idempotent insertion of durable FCM outbox records (dispatched once via processOutboxQueue)
       for (const ob of outboxBatch) {
         try {
-          const existingOutbox = await NotificationOutbox.findOne({
-            recipientId: ob.recipientId,
-            type: 'NEW_JOB_OFFER',
-            'payload.bookingId': newBooking.customId,
-          }).lean();
-          if (!existingOutbox) {
-            await NotificationOutbox.create(ob);
-          }
+          await NotificationOutbox.findOneAndUpdate(
+            { notificationId: ob.notificationId, channel: ob.channel || 'PUSH' },
+            {
+              $setOnInsert: {
+                ...ob,
+                eventId: ob.eventId || `evt_job_offer_${newBooking.customId}_${ob.recipientId}`,
+              },
+            },
+            { upsert: true, returnDocument: 'after' }
+          );
         } catch (e) {
           console.warn('[Outbox Create Warning] Could not insert outbox record for worker:', e.message);
         }
       }
-    }
-
-    // Direct immediate OneSignal push dispatch for every eligible partner
-    for (const item of candidateBatch) {
-      const workerDoc = item.worker || item;
-      const workerIdStr = workerDoc._id ? workerDoc._id.toString() : (workerDoc.customId || workerDoc.id);
-      if (!workerIdStr) continue;
-
-      const formattedDistance = item.distanceKm > 0 ? `${item.distanceKm} km` : 'Near you';
-      const title = 'New Service Request Available! ⚡';
-      const body = `New ${newBooking.service} job in ${newBooking.area || newBooking.city || 'Trichy'} (${formattedDistance}). Payout: ${payoutFormatted}`;
-
-      oneSignalService.sendNotificationToUser(workerIdStr, {
-        title,
-        body,
-        data: {
-          type: 'NEW_JOB_OFFER',
-          bookingId: String(newBooking.customId),
-          service: newBooking.service,
-          category: newBooking.category,
-          payout: payoutFormatted,
-          distance: formattedDistance,
-          deepLink: `homestepin://bookings/${newBooking.customId}`,
-        },
-        sound: 'homestepin_notification.wav',
-      }, 'partner').then(async (dispatchRes) => {
-        console.log(`[BOOKING_PARTNER_PUSH] bookingId=${newBooking.customId} workerId=${workerIdStr} success=${dispatchRes?.success} recipients=${dispatchRes?.recipients} providerId=${dispatchRes?.id || 'none'}`);
-        if (dispatchRes && dispatchRes.success && dispatchRes.recipients > 0) {
-          await NotificationOutbox.updateOne(
-            { recipientId: workerIdStr, type: 'NEW_JOB_OFFER', 'payload.bookingId': newBooking.customId },
-            {
-              $set: {
-                status: 'DELIVERED',
-                deliveredAt: new Date(),
-                providerMessageId: String(dispatchRes.id),
-                providerResponse: { id: dispatchRes.id, recipients: dispatchRes.recipients, targetedBy: dispatchRes.targetedBy || 'alias' },
-              }
-            }
-          ).catch(() => {});
-        }
-      }).catch(err => {
-        console.warn(`[BOOKING_PARTNER_PUSH_ERR] bookingId=${newBooking.customId} workerId=${workerIdStr} error=${err.message}`);
-      });
+      setImmediate(processOutboxQueue);
     }
 
     // Offload real-time socket broadcasting to next event tick
@@ -7148,21 +7134,6 @@ async function handleCreateBooking(req, res) {
     type: 'NEW_JOB_AVAILABLE',
     booking: formatWorkerJob(newBooking, null),
   });
-
-  // Dispatch background push notification to eligible workers via OneSignal
-  if (eligibleWorkers && eligibleWorkers.length > 0) {
-    const workerTargetIds = eligibleWorkers
-      .map(item => {
-        const wDoc = item.worker || item;
-        return wDoc.customId || (wDoc._id ? wDoc._id.toString() : null) || wDoc.id;
-      })
-      .filter(Boolean);
-    if (workerTargetIds.length > 0) {
-      oneSignalService
-        .notifyJobOfferToWorkers(workerTargetIds, newBooking)
-        .catch(err => console.warn('[OneSignal Job Dispatch Warning]:', err.message));
-    }
-  }
 
   broadcastToAdmins({
     type: 'NEW_BOOKING_CREATED',
@@ -8224,6 +8195,72 @@ app.post('/api/bookings/:id/reject-quote', authRequired, requireRoles('customer'
 });
 
 // ── Authoritative Real-Time Service Rating Aggregator ─────────────────
+async function computeAuthoritativeServiceRatingsMap(services = []) {
+  const resultMap = new Map();
+  if (!Array.isArray(services) || services.length === 0) return resultMap;
+
+  const [eligibleBookings, eligibleReviews] = await Promise.all([
+    Booking.find({
+      rating: { $gte: 1, $lte: 5 },
+      status: { $in: ['Completed', 'COMPLETED', 'Finished', 'Settled', 'PAYMENT_SETTLED'] },
+      moderationStatus: { $nin: ['Rejected', 'rejected', 'Spam', 'spam'] },
+    })
+      .select('customId id service cartItems rating')
+      .lean(),
+    Review.find({
+      rating: { $gte: 1, $lte: 5 },
+      isDeleted: { $ne: true },
+      moderationStatus: { $nin: ['Rejected', 'rejected', 'Spam', 'spam'] },
+    })
+      .select('booking service serviceId rating')
+      .lean(),
+  ]);
+
+  const norm = v => String(v || '').trim().toLowerCase();
+
+  for (const s of services) {
+    const svcMongoId = s._id ? s._id.toString() : '';
+    const identifiers = new Set([norm(s.customId), norm(s.name), norm(s.slug), norm(svcMongoId)].filter(Boolean));
+    const perBookingRatings = new Map();
+
+    for (const b of eligibleBookings) {
+      const matchesPrimary = identifiers.has(norm(b.service));
+      const matchesCart =
+        Array.isArray(b.cartItems) &&
+        b.cartItems.some(it => identifiers.has(norm(it?.serviceId)) || identifiers.has(norm(it?.serviceName)));
+      if (!matchesPrimary && !matchesCart) continue;
+
+      const key = b.customId || b.id || b._id?.toString();
+      if (key && typeof b.rating === 'number') {
+        perBookingRatings.set(String(key), b.rating);
+      }
+    }
+
+    for (const r of eligibleReviews) {
+      const matchesReview =
+        identifiers.has(norm(r.serviceId)) || identifiers.has(norm(r.service));
+      if (!matchesReview) continue;
+
+      if (r.booking && typeof r.rating === 'number' && !perBookingRatings.has(String(r.booking))) {
+        perBookingRatings.set(String(r.booking), r.rating);
+      }
+    }
+
+    const ratingsList = Array.from(perBookingRatings.values());
+    const ratingCount = ratingsList.length;
+    const ratingAvg =
+      ratingCount > 0
+        ? Number((ratingsList.reduce((acc, cur) => acc + cur, 0) / ratingCount).toFixed(1))
+        : null;
+
+    if (svcMongoId) {
+      resultMap.set(svcMongoId, { ratingAvg, ratingCount });
+    }
+  }
+
+  return resultMap;
+}
+
 async function recalculateServiceRating(serviceIdentifier) {
   if (!serviceIdentifier) return null;
   try {
@@ -8327,15 +8364,18 @@ app.get('/api/services/:id/ratings', async (req, res) => {
       { slug: req.params.id },
       { _id: /^[0-9a-fA-F]{24}$/.test(req.params.id) ? req.params.id : null },
     ].filter(Boolean),
-  }).select('customId name ratingAvg ratingCount').lean();
+  }).select('_id customId name slug ratingAvg ratingCount').lean();
 
   if (!service) return res.status(404).json({ error: 'Service not found.' });
+
+  const ratingsMap = await computeAuthoritativeServiceRatingsMap([service]);
+  const stats = ratingsMap.get(service._id.toString()) || { ratingAvg: null, ratingCount: 0 };
 
   return res.json({
     serviceId: service.customId || service._id.toString(),
     serviceName: service.name,
-    averageRating: typeof service.ratingAvg === 'number' ? service.ratingAvg : null,
-    reviewCount: typeof service.ratingCount === 'number' ? service.ratingCount : 0,
+    averageRating: stats.ratingAvg,
+    reviewCount: stats.ratingCount,
   });
 });
 
@@ -8425,12 +8465,8 @@ app.post(
       const profBehaviour = parseSubScore(professionalBehaviour);
       const wrkQuality = parseSubScore(workQuality);
 
-      // 7. Save Rating to Booking
-      booking.rating = parsedRating;
-      booking.review = reviewString;
-      await booking.save();
-
-      // Lookup canonical serviceId if available
+      // 7. Lookup canonical serviceId if available
+      const bookingKey = booking.customId || booking.id;
       const matchedSvc = booking.service
         ? await Service.findOne({
             $or: [{ customId: booking.service }, { name: booking.service }],
@@ -8439,27 +8475,40 @@ app.post(
             .lean()
         : null;
 
-      // 8. Create / Upsert Review Record
-      const savedReview = await Review.findOneAndUpdate(
-        { booking: booking.customId || booking.id },
-        {
-          $set: {
-            booking: booking.customId || booking.id,
-            customer: booking.customerId,
-            worker: booking.providerId,
-            service: booking.service,
-            serviceId: matchedSvc?.customId || null,
-            rating: parsedRating,
-            serviceQuality: svcQuality,
-            professionalBehaviour: profBehaviour,
-            workQuality: wrkQuality,
-            comment: reviewString,
-            moderationStatus: 'Approved',
-            isDeleted: false,
-          },
-        },
-        { upsert: true, returnDocument: 'after' }
-      );
+      // 8. Create Review Record atomically (unique index on booking prevents concurrent duplicates)
+      let savedReview;
+      try {
+        savedReview = await Review.create({
+          booking: bookingKey,
+          customer: booking.customerId,
+          worker: booking.providerId,
+          service: booking.service,
+          serviceId: matchedSvc?.customId || null,
+          rating: parsedRating,
+          serviceQuality: svcQuality,
+          professionalBehaviour: profBehaviour,
+          workQuality: wrkQuality,
+          comment: reviewString,
+          moderationStatus: 'Approved',
+          isDeleted: false,
+        });
+      } catch (reviewErr) {
+        if (reviewErr && reviewErr.code === 11000) {
+          const dupReview = await Review.findOne({ booking: bookingKey }).lean();
+          return res.status(409).json({
+            error: 'This booking has already been rated.',
+            code: 'ALREADY_RATED',
+            rating: booking.rating || dupReview?.rating || parsedRating,
+            booking: formatBooking(booking),
+          });
+        }
+        throw reviewErr;
+      }
+
+      // Save Rating to Booking
+      booking.rating = parsedRating;
+      booking.review = reviewString;
+      await booking.save();
 
       // 9. Recalculate Professional's Aggregate Rating & Review Count
       if (booking.providerId) {
@@ -8491,6 +8540,7 @@ app.post(
             if (it.serviceId) await recalculateServiceRating(it.serviceId);
           }
         }
+        invalidateCatalogCache();
 
         // 10. Dispatch Real-Time Notification to Worker
         await createAndDispatchNotification({
@@ -9262,12 +9312,13 @@ app.get('/api/admin/guarantees', authRequired, requireRoles('admin'), async (req
     }
 
     if (search) {
+      const safeSearch = escapeRegex(String(search).slice(0, 100));
       query.$or = [
-        { guaranteeId: new RegExp(String(search), 'i') },
-        { originalBookingId: new RegExp(String(search), 'i') },
-        { customerName: new RegExp(String(search), 'i') },
-        { workerName: new RegExp(String(search), 'i') },
-        { service: new RegExp(String(search), 'i') },
+        { guaranteeId: new RegExp(safeSearch, 'i') },
+        { originalBookingId: new RegExp(safeSearch, 'i') },
+        { customerName: new RegExp(safeSearch, 'i') },
+        { workerName: new RegExp(safeSearch, 'i') },
+        { service: new RegExp(safeSearch, 'i') },
       ];
     }
 
@@ -10720,6 +10771,21 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
     ? (booking.providerName || 'Partner')
     : (booking.customerName || 'Customer');
 
+  // Supersede any stale ringing/active call sessions on this booking
+  await CallSession.updateMany(
+    {
+      bookingId: booking.customId || booking.id,
+      status: { $in: ['CALL_INITIATED', 'CALL_RINGING', 'CALL_CONNECTED'] },
+    },
+    {
+      $set: {
+        status: 'CALL_ENDED',
+        endedAt: new Date(),
+        endReason: 'superseded',
+      },
+    }
+  ).catch(() => {});
+
   const callSession = await CallSession.create({
     callSessionId: `CALL-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
     bookingId: booking.customId || booking.id,
@@ -10733,6 +10799,8 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
     startedAt: new Date(),
     maskedLine: true,
   });
+
+  console.log(`[CALL_STATE] callId=${callSession.callSessionId} event=rest_initiate prevState=NONE nextState=CALL_RINGING reason=caller_initiated bookingId=${booking.customId || booking.id}`);
 
   const activeIceServers = resolveWebRtcIceServers(req.auth);
 
@@ -10764,27 +10832,41 @@ app.post(['/api/bookings/:id/call', '/api/bookings/:id/call/initiate'], authRequ
     callerRole: req.auth.role,
   });
 
-  // Push notification for incoming call (high-priority alert to wake recipient device)
-  try {
-    await createAndDispatchNotification({
-      recipientId: receiverId,
-      eventId: `call_init_${callSession.callSessionId}`,
-      type: 'INCOMING_CALL',
-      priority: 'CRITICAL',
-      title: `Incoming call from ${req.auth.name || 'HomeStepIn'}`,
-      body: `Calling regarding Booking #${booking.customId || booking.id}`,
-      bookingId: booking.customId || booking.id,
-      metadata: {
-        callSessionId: callSession.callSessionId,
-        callerId: req.auth.sub,
-        callerName: req.auth.name || 'HomeStepIn',
-        callerRole: req.auth.role,
-        bookingId: booking.customId || booking.id,
-      },
-    });
-  } catch (err) {
-    console.warn('[Call Push] Failed to trigger notification:', err.message);
-  }
+  // Guarded 35s ring timeout (atomic: never terminates an answered/connected call)
+  setTimeout(async () => {
+    try {
+      const timedOutSession = await CallSession.findOneAndUpdate(
+        {
+          callSessionId: callSession.callSessionId,
+          status: { $in: ['CALL_INITIATED', 'CALL_RINGING'] },
+        },
+        {
+          $set: {
+            status: 'MISSED',
+            endedAt: new Date(),
+            durationSeconds: 0,
+            endReason: 'missed',
+          },
+        },
+        { returnDocument: 'after' }
+      );
+      if (timedOutSession) {
+        console.log(`[CALL_STATE] callId=${timedOutSession.callSessionId} event=rest_ring_timeout prevState=CALL_RINGING nextState=MISSED reason=unanswered_35s`);
+        const missedPayload = {
+          type: 'call_ended',
+          callSessionId: timedOutSession.callSessionId,
+          bookingId: timedOutSession.bookingId,
+          status: 'MISSED',
+          durationSeconds: 0,
+          reason: 'missed',
+        };
+        broadcastToRoom(timedOutSession.bookingId, missedPayload);
+        broadcastToRoom(`user_${timedOutSession.callerId}`, missedPayload);
+        broadcastToRoom(`user_${timedOutSession.receiverId}`, missedPayload);
+        sendCallDismissPush(timedOutSession.receiverId, timedOutSession.receiverRole, timedOutSession.callSessionId, timedOutSession.bookingId, 'missed');
+      }
+    } catch (_) {}
+  }, CALL_RING_TIMEOUT_MS);
 
   broadcastToRoom(booking.customId || booking.id, {
     type: 'call_ringing',
@@ -10821,7 +10903,7 @@ function sendIncomingCallPush({
 }) {
   if (!receiverId || !callSessionId) return;
   const appType = (receiverRole === 'worker' || receiverRole === 'partner') ? 'partner' : 'customer';
-  fcmService.sendToUser(
+  oneSignalService.sendNotificationToUser(
     receiverId,
     {
       title: `Incoming call from ${callerName || 'HomeStepIn'}`,
@@ -10829,6 +10911,7 @@ function sendIncomingCallPush({
       data: {
         type: 'INCOMING_CALL',
         eventType: 'INCOMING_CALL',
+        eventId: `call_init_${callSessionId}`,
         callSessionId: String(callSessionId),
         callId: String(callSessionId),
         bookingId: bookingId ? String(bookingId) : '',
@@ -10837,23 +10920,25 @@ function sendIncomingCallPush({
         callerRole: String(callerRole || ''),
         receiverId: String(receiverId),
         receiverRole: String(receiverRole || ''),
+        priority: 'CRITICAL',
         timestamp: String(Date.now()),
       },
     },
     appType
-  ).catch(err => console.warn('[Direct Incoming Call FCM error]:', err.message));
+  ).catch(err => console.warn('[Direct Incoming Call OneSignal error]:', err.message));
 }
 
 function sendCallDismissPush(receiverId, receiverRole, callSessionId, bookingId, reason = 'ended') {
   if (!receiverId || !callSessionId) return;
   const appType = (receiverRole === 'worker' || receiverRole === 'partner') ? 'partner' : 'customer';
-  fcmService.sendToUser(
+  oneSignalService.sendNotificationToUser(
     receiverId,
     {
       title: 'Call Ended',
       body: '',
       data: {
         type: 'CALL_DISMISS',
+        eventId: `call_dismiss_${callSessionId}_${reason}`,
         callSessionId: String(callSessionId),
         callId: String(callSessionId),
         bookingId: bookingId ? String(bookingId) : '',
@@ -10888,48 +10973,68 @@ app.post('/api/bookings/:id/call/:callSessionId/accept', authRequired, async (re
     });
   }
 
-  session.status = 'CALL_CONNECTED';
-  session.connectedAt = new Date();
-  await session.save();
+  const prevState = session.status;
+  if (['CALL_ENDED', 'CALL_REJECTED', 'MISSED'].includes(prevState)) {
+    return res.status(409).json({
+      error: `Cannot accept call in terminal state: ${prevState}`,
+      code: 'CALL_ALREADY_TERMINATED',
+      status: prevState,
+    });
+  }
 
-  // Suppress any remaining ringing push notification for this call
-  NotificationOutbox.updateMany(
-    {
-      channel: 'PUSH',
-      $or: [
-        { 'payload.metadata.callSessionId': session.callSessionId },
-        { notificationId: `call_init_${session.callSessionId}` }
-      ],
-      status: { $in: ['PENDING', 'PROCESSING', 'FAILED'] },
-    },
-    { $set: { status: 'DEAD_LETTER', lastError: 'Call already connected/accepted', nextRetryAt: null } }
-  ).catch(() => {});
+  const acceptedSession =
+    prevState === 'CALL_CONNECTED'
+      ? session
+      : await CallSession.findOneAndUpdate(
+          {
+            callSessionId: session.callSessionId,
+            status: { $in: ['CALL_INITIATED', 'CALL_RINGING'] },
+          },
+          {
+            $set: {
+              status: 'CALL_CONNECTED',
+              connectedAt: new Date(),
+            },
+          },
+          { returnDocument: 'after' }
+        );
+
+  if (!acceptedSession) {
+    const latest = await CallSession.findOne({ callSessionId: session.callSessionId }).lean();
+    return res.status(409).json({
+      error: `Call is no longer ringing (state: ${latest?.status || 'UNKNOWN'}).`,
+      code: 'CALL_ALREADY_TERMINATED',
+      status: latest?.status || 'UNKNOWN',
+    });
+  }
+
+  console.log(`[CALL_STATE] callId=${acceptedSession.callSessionId} event=rest_call_accept prevState=${prevState} nextState=CALL_CONNECTED reason=receiver_answered user=${req.auth.sub}`);
 
   const connectedPayload = {
     type: 'call_connected',
-    callSessionId: session.callSessionId,
-    bookingId: session.bookingId,
-    connectedAt: session.connectedAt.toISOString(),
+    callSessionId: acceptedSession.callSessionId,
+    bookingId: acceptedSession.bookingId,
+    connectedAt: acceptedSession.connectedAt.toISOString(),
   };
 
-  broadcastToRoom(session.bookingId, connectedPayload);
-  broadcastToRoom(`user_${session.callerId}`, connectedPayload);
-  broadcastToRoom(`user_${session.receiverId}`, connectedPayload);
+  broadcastToRoom(acceptedSession.bookingId, connectedPayload);
+  broadcastToRoom(`user_${acceptedSession.callerId}`, connectedPayload);
+  broadcastToRoom(`user_${acceptedSession.receiverId}`, connectedPayload);
 
-  sendCallDismissPush(session.receiverId, session.receiverRole, session.callSessionId, session.bookingId, 'accepted');
+  sendCallDismissPush(acceptedSession.receiverId, acceptedSession.receiverRole, acceptedSession.callSessionId, acceptedSession.bookingId, 'accepted');
 
   const activeIceServers = resolveWebRtcIceServers(req.auth);
 
   return res.json({
     success: true,
     status: 'CALL_CONNECTED',
-    connectedAt: session.connectedAt,
+    connectedAt: acceptedSession.connectedAt,
     iceServers: activeIceServers,
   });
 });
 
-// 5. End / Reject In-App Call
-app.post(['/api/bookings/:id/call/:callSessionId/end', '/api/bookings/:id/call/:callSessionId/decline'], optionalAuth, async (req, res) => {
+// 5. End / Reject In-App Call (Authenticated & Participant-Authorized)
+app.post(['/api/bookings/:id/call/:callSessionId/end', '/api/bookings/:id/call/:callSessionId/decline'], authRequired, async (req, res) => {
   const session = await CallSession.findOne({ callSessionId: req.params.callSessionId });
   if (!session) return res.status(404).json({ error: 'Call session not found.' });
 
@@ -10938,23 +11043,13 @@ app.post(['/api/bookings/:id/call/:callSessionId/end', '/api/bookings/:id/call/:
     return res.json({ success: true, status: session.status, durationSeconds: session.durationSeconds || 0, endReason: session.endReason });
   }
 
-  // If authenticated, check participant authorization
-  if (req.auth) {
-    const authUserIds = [req.auth.sub, req.auth.id, req.auth.customId, req.auth._id].filter(Boolean).map(String);
-    const isAuthorized = authUserIds.includes(String(session.callerId)) ||
-                         authUserIds.includes(String(session.receiverId)) ||
-                         req.auth.role === 'admin';
-    if (!isAuthorized) {
-      return res.status(403).json({ error: 'Unauthorized to terminate this call session.' });
-    }
-  } else {
-    // Unauthenticated decline from background notification receiver:
-    // Only allow declining if call is currently ringing or initiated
-    const { reason } = req.body;
-    const isReject = reason === 'declined' || session.status === 'CALL_RINGING';
-    if (!isReject || (session.status !== 'CALL_RINGING' && session.status !== 'CALL_INITIATED')) {
-      return res.status(401).json({ error: 'Authentication required to end connected call.' });
-    }
+  const authUserIds = [req.auth.sub, req.auth.id, req.auth.customId, req.auth._id].filter(Boolean).map(String);
+  const isAuthorized =
+    authUserIds.includes(String(session.callerId)) ||
+    authUserIds.includes(String(session.receiverId)) ||
+    req.auth.role === 'admin';
+  if (!isAuthorized) {
+    return res.status(403).json({ error: 'Unauthorized to terminate this call session.' });
   }
 
   const { reason } = req.body;
@@ -11044,62 +11139,76 @@ app.get('/api/webrtc/ice-servers', authRequired, (req, res) => {
 
 // ── 6. NOTIFICATIONS DOMAIN ───────────────────────────────────────────
 
-// Register Device Push / OneSignal Subscription Token (Multi-Device Safe & JWT-Authenticated)
+// Register Device OneSignal Subscription & Push Token (Multi-Device Safe & JWT-Authenticated)
 async function handleRegisterPushToken(req, res) {
-  const token = req.body.token || req.body.subscriptionId || req.body.playerId || req.body.pushToken;
-  const { deviceId, platform } = req.body;
-  if (!token) return res.status(400).json({ error: 'Push subscription token string is required.' });
+  const token = req.body.subscriptionId || req.body.playerId || req.body.token || req.body.pushToken || req.body.fcmToken;
+  const fcmTok = req.body.fcmToken;
+  const { deviceId, platform, appType: bodyAppType } = req.body;
+  if (!token && !fcmTok) return res.status(400).json({ error: 'Push subscription token string is required.' });
 
   const user = await findUserByIdOrIdentifier(req.auth.sub);
   if (!user) return res.status(404).json({ error: 'User not found.' });
 
-  const cleanToken = String(token).trim();
+  const cleanToken = String(token || fcmTok).trim();
   const cleanPlatform = ['android', 'ios', 'web'].includes(platform) ? platform : 'android';
   const cleanDeviceId = deviceId || `dev_${Date.now()}_${Math.floor(100 + Math.random() * 900)}`;
+  const normalizedAppType =
+    bodyAppType === 'partner' || bodyAppType === 'worker' || user.role === 'worker' || user.role === 'partner'
+      ? 'partner'
+      : 'customer';
 
   // 1. Update pushSubscriptions (OneSignal)
   if (!user.pushSubscriptions) user.pushSubscriptions = [];
-  const existingSubIdx = user.pushSubscriptions.findIndex(
-    s => s.subscriptionId === cleanToken || (deviceId && s.deviceId === deviceId)
-  );
-  if (existingSubIdx !== -1) {
-    user.pushSubscriptions[existingSubIdx].subscriptionId = cleanToken;
-    if (deviceId) user.pushSubscriptions[existingSubIdx].deviceId = cleanDeviceId;
-    user.pushSubscriptions[existingSubIdx].platform = cleanPlatform;
-    user.pushSubscriptions[existingSubIdx].lastSeenAt = new Date();
-  } else {
-    user.pushSubscriptions.push({
-      subscriptionId: cleanToken,
-      deviceId: cleanDeviceId,
-      platform: cleanPlatform,
-      lastSeenAt: new Date(),
-    });
-  }
-  if (user.pushSubscriptions.length > 10) {
-    user.pushSubscriptions = user.pushSubscriptions.slice(-10);
+  if (!cleanToken.startsWith('dev_')) {
+    const existingSubIdx = user.pushSubscriptions.findIndex(
+      s => s.subscriptionId === cleanToken || (deviceId && s.deviceId === deviceId)
+    );
+    if (existingSubIdx !== -1) {
+      user.pushSubscriptions[existingSubIdx].subscriptionId = cleanToken;
+      user.pushSubscriptions[existingSubIdx].deviceId = cleanDeviceId;
+      user.pushSubscriptions[existingSubIdx].platform = cleanPlatform;
+      user.pushSubscriptions[existingSubIdx].lastSeenAt = new Date();
+    } else {
+      user.pushSubscriptions.push({
+        subscriptionId: cleanToken,
+        deviceId: cleanDeviceId,
+        platform: cleanPlatform,
+        lastSeenAt: new Date(),
+      });
+    }
+    if (user.pushSubscriptions.length > 10) {
+      user.pushSubscriptions = user.pushSubscriptions.slice(-10);
+    }
   }
 
-  // 2. Backward compatibility mirror in fcmTokens
+  // 2. Store FCM transport token if provided
+  const cleanFcm = fcmTok ? String(fcmTok).trim() : cleanToken;
   if (!user.fcmTokens) user.fcmTokens = [];
-  const existingFcmIdx = user.fcmTokens.findIndex(
-    t => t.token === cleanToken || (deviceId && t.deviceId === deviceId)
-  );
-  if (existingFcmIdx !== -1) {
-    user.fcmTokens[existingFcmIdx].token = cleanToken;
-    user.fcmTokens[existingFcmIdx].lastSeenAt = new Date();
-  } else {
-    user.fcmTokens.push({
-      token: cleanToken,
-      deviceId: cleanDeviceId,
-      platform: cleanPlatform,
-      lastSeenAt: new Date(),
-    });
-  }
-  if (user.fcmTokens.length > 10) {
-    user.fcmTokens = user.fcmTokens.slice(-10);
+  if (!cleanFcm.startsWith('dev_')) {
+    const existingFcmIdx = user.fcmTokens.findIndex(
+      t => t.token === cleanFcm || (deviceId && t.deviceId === deviceId)
+    );
+    if (existingFcmIdx !== -1) {
+      user.fcmTokens[existingFcmIdx].token = cleanFcm;
+      user.fcmTokens[existingFcmIdx].deviceId = cleanDeviceId;
+      user.fcmTokens[existingFcmIdx].platform = cleanPlatform;
+      user.fcmTokens[existingFcmIdx].appType = normalizedAppType;
+      user.fcmTokens[existingFcmIdx].lastSeenAt = new Date();
+    } else {
+      user.fcmTokens.push({
+        token: cleanFcm,
+        deviceId: cleanDeviceId,
+        platform: cleanPlatform,
+        appType: normalizedAppType,
+        lastSeenAt: new Date(),
+      });
+    }
+    if (user.fcmTokens.length > 10) {
+      user.fcmTokens = user.fcmTokens.slice(-10);
+    }
   }
 
-  // 3. Mark worker as online upon active push subscription registration
+  // Mark worker as online upon active push registration
   if (user.role === 'worker' || user.role === 'partner') {
     user.online = true;
   }
@@ -11121,7 +11230,7 @@ app.post('/api/auth/fcm-token', authRequired, handleRegisterPushToken);
 
 // Deregister Device Push Token (Logout & Account Switching Safety)
 async function handleDeregisterPushToken(req, res) {
-  const token = req.body.token || req.body.subscriptionId || req.body.pushToken || req.query.token;
+  const token = req.body.subscriptionId || req.body.token || req.body.pushToken || req.body.fcmToken || req.query.token;
   const deviceId = req.body.deviceId || req.query.deviceId;
 
   const user = await findUserByIdOrIdentifier(req.auth.sub);
@@ -11157,25 +11266,13 @@ app.get('/api/notifications/public-config', async (req, res) => {
   const customerConfig = oneSignalService.getOneSignalConfig('customer');
   const partnerConfig = oneSignalService.getOneSignalConfig('partner');
 
-  const envKeyScan = {
-    ONESIGNAL_REST_API_KEY: Boolean(process.env.ONESIGNAL_REST_API_KEY),
-    ONESIGNAL_API_KEY: Boolean(process.env.ONESIGNAL_API_KEY),
-    ONESIGNAL_KEY: Boolean(process.env.ONESIGNAL_KEY),
-    ONESIGNAL_PARTNER_REST_API_KEY: Boolean(process.env.ONESIGNAL_PARTNER_REST_API_KEY),
-    ONESIGNAL_PARTNER_API_KEY: Boolean(process.env.ONESIGNAL_PARTNER_API_KEY),
-    ONESIGNAL_PARTNER_KEY: Boolean(process.env.ONESIGNAL_PARTNER_KEY),
-    ONE_SIGNAL_REST_API_KEY: Boolean(process.env.ONE_SIGNAL_REST_API_KEY),
-    ONE_SIGNAL_API_KEY: Boolean(process.env.ONE_SIGNAL_API_KEY),
-  };
-
   const baseResponse = {
+    provider: 'onesignal',
     oneSignalAppId: isWorker
       ? (config.oneSignalPartnerAppId || process.env.ONESIGNAL_PARTNER_APP_ID || '3ad71bb0-508d-4b7d-a09f-64754400c57b')
       : (config.oneSignalAppId || process.env.ONESIGNAL_APP_ID || '28d1903d-40bf-4e76-9e0a-b2b005df2aae'),
     customerConfigured: Boolean(customerConfig.isConfigured),
     partnerConfigured: Boolean(partnerConfig.isConfigured),
-    partnerHasDedicatedKey: Boolean(process.env.ONESIGNAL_PARTNER_REST_API_KEY && process.env.ONESIGNAL_PARTNER_REST_API_KEY !== process.env.ONESIGNAL_REST_API_KEY),
-    envKeyScan,
   };
 
   // Safe read-only diagnostics for troubleshooting production booking dispatches
@@ -11199,7 +11296,7 @@ app.get('/api/notifications/public-config', async (req, res) => {
             online: w.online,
             services: w.services || [],
             approvedServices: w.approvedServices || [],
-            pushSubscriptionsCount: Array.isArray(w.pushSubscriptions) ? w.pushSubscriptions.length : 0,
+            fcmTokensCount: Array.isArray(w.fcmTokens) ? w.fcmTokens.length : 0,
           })),
           recentBookings: recentBookings.map(b => ({
             bookingId: b.customId,
@@ -11890,7 +11987,7 @@ app.get('/api/admin/workers', authRequired, requireRoles('admin'), async (req, r
   }
 
   if (kycStatus && kycStatus !== 'all') {
-    query.kycStatus = new RegExp(`^${kycStatus}$`, 'i');
+    query.kycStatus = new RegExp(`^${escapeRegex(String(kycStatus).trim().slice(0, 100))}$`, 'i');
   }
 
   if (service && service !== 'all') {
@@ -11898,7 +11995,7 @@ app.get('/api/admin/workers', authRequired, requireRoles('admin'), async (req, r
   }
 
   if (search) {
-    const q = String(search).trim();
+    const q = escapeRegex(String(search).trim().slice(0, 100));
     query.$or = [
       { name: new RegExp(q, 'i') },
       { email: new RegExp(q, 'i') },
@@ -12372,7 +12469,7 @@ app.get('/api/admin/customers', authRequired, requireRoles('admin'), async (req,
   }
 
   if (search) {
-    const q = String(search).trim();
+    const q = escapeRegex(String(search).trim().slice(0, 100));
     query.$or = [
       { name: new RegExp(q, 'i') },
       { email: new RegExp(q, 'i') },
@@ -12599,16 +12696,16 @@ app.get('/api/admin/bookings', authRequired, requireRoles('admin'), async (req, 
     } else if (['CANCELLED', 'REJECTED', 'DECLINED', 'EXPIRED'].includes(s)) {
       query.status = { $in: CANONICAL_CANCELLED_STATUS_VARIANTS };
     } else {
-      query.status = new RegExp(`^${status}$`, 'i');
+      query.status = new RegExp(`^${escapeRegex(String(status).trim().slice(0, 100))}$`, 'i');
     }
   }
 
   if (service && service !== 'all') {
-    query.service = new RegExp(`^${service}$`, 'i');
+    query.service = new RegExp(`^${escapeRegex(String(service).trim().slice(0, 100))}$`, 'i');
   }
 
   if (paymentStatus && paymentStatus !== 'all') {
-    query.paymentStatus = new RegExp(`^${paymentStatus}$`, 'i');
+    query.paymentStatus = new RegExp(`^${escapeRegex(String(paymentStatus).trim().slice(0, 100))}$`, 'i');
   }
 
   if (workerId && workerId !== 'all') {
@@ -12620,7 +12717,7 @@ app.get('/api/admin/bookings', authRequired, requireRoles('admin'), async (req, 
   }
 
   if (search) {
-    const q = String(search).trim();
+    const q = escapeRegex(String(search).trim().slice(0, 100));
     query.$or = [
       { customId: new RegExp(q, 'i') },
       { customerName: new RegExp(q, 'i') },
@@ -13893,7 +13990,7 @@ app.get('/api/admin/coupons', authRequired, requireRoles('admin'), async (req, r
   }
 
   if (search && search.trim()) {
-    const q = search.trim();
+    const q = escapeRegex(String(search).trim().slice(0, 100));
     filter.$or = [
       { code: new RegExp(q, 'i') },
       { title: new RegExp(q, 'i') },
@@ -14926,7 +15023,7 @@ app.get('/api/admin/search', authRequired, requireRoles('admin'), async (req, re
     return res.json({ results: { bookings: [], workers: [], customers: [], complaints: [] } });
   }
 
-  const regex = new RegExp(q, 'i');
+  const regex = new RegExp(escapeRegex(q.slice(0, 100)), 'i');
 
   const [bookings, workers, customers, complaints] = await Promise.all([
     Booking.find({
@@ -15557,7 +15654,7 @@ app.get('/api/admin/service-areas/out-of-area-attempts', authRequired, requireRo
       query.type = type;
     }
     if (search && search.trim()) {
-      const q = new RegExp(search.trim(), 'i');
+      const q = new RegExp(escapeRegex(String(search).trim().slice(0, 100)), 'i');
       query.$or = [{ address: q }, { userEmail: q }, { userPhone: q }, { city: q }, { pincode: q }];
     }
 
@@ -15676,6 +15773,7 @@ async function startServer() {
       { $set: { chatLocked: true } }
     ).catch(err => console.warn('[ChatLock Backfill Warning]:', err));
     await cleanLegacyCustomerAddresses().catch(err => console.warn('[Clean Addresses Warning]:', err));
+    recalculateAllServiceRatings().catch(err => console.warn('[Startup Rating Sync Warning]:', err.message));
 
     const resendStatus = resendService.validateResendConfig();
     if (resendStatus.configured) {

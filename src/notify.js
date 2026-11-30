@@ -1,7 +1,6 @@
 const Notification = require('./models/Notification');
 const AuditLog = require('./models/AuditLog');
 const oneSignalService = require('./services/oneSignalService');
-const fcmService = require('./services/fcmService');
 
 async function notify(userId, { title, body, type, booking, data, dedupeKey }) {
   if (dedupeKey) {
@@ -20,14 +19,14 @@ async function notify(userId, { title, body, type, booking, data, dedupeKey }) {
   const io = global.__hsiIo;
   if (io) io.to(`user:${userId}`).emit('notification', serializeNotification(doc));
 
-  // Dispatch background push notification: FCM first (when configured + token present), OneSignal fallback
+  // Dispatch background push notification exclusively via OneSignal
   if (userId) {
     const User = require('./models/User');
     User.findById(userId)
       .select('role')
       .lean()
       .then(async u => {
-        const appType = u?.role === 'worker' ? 'partner' : 'customer';
+        const appType = u?.role === 'worker' || u?.role === 'partner' ? 'partner' : 'customer';
         const pushPayload = {
           title,
           body,
@@ -40,13 +39,9 @@ async function notify(userId, { title, body, type, booking, data, dedupeKey }) {
           },
         };
 
-        const fcmRes = await fcmService.sendToUser(userId, pushPayload, appType).catch(() => null);
-        if (fcmRes && fcmRes.success && fcmRes.recipients > 0) {
-          return fcmRes;
-        }
         return oneSignalService.sendNotificationToUser(userId, pushPayload, appType);
       })
-      .catch(err => console.warn('[Push Notification Dispatch Warning]:', err.message));
+      .catch(err => console.warn('[OneSignal Push Dispatch Warning]:', err.message));
   }
 
   return doc;

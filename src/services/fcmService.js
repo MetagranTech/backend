@@ -270,6 +270,7 @@ async function sendToUser(userId, { title, body, data = {}, sound = 'default' },
         notification: {
           icon: 'ic_notification',
           channelId,
+          tag: correlationId,
           sound: sound === null ? undefined : (isChatMessage ? 'homestepin_message' : 'homestepin_notification'),
         },
       },

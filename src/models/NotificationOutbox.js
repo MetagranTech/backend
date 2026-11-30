@@ -4,6 +4,7 @@ const notificationOutboxSchema = new mongoose.Schema(
   {
     outboxId: { type: String, unique: true, required: true, index: true },
     notificationId: { type: String, required: true, index: true },
+    eventId: { type: String, default: null, index: true },
     recipientId: { type: String, required: true, index: true },
     type: { type: String, required: true, index: true },
     channel: { type: String, enum: ['PUSH', 'EMAIL', 'SMS', 'WEBSOCKET'], default: 'PUSH' },
@@ -29,7 +30,7 @@ const notificationOutboxSchema = new mongoose.Schema(
 
 notificationOutboxSchema.index({ status: 1, nextRetryAt: 1, lockedAt: 1 });
 notificationOutboxSchema.index({ status: 1, lockedAt: 1 });
-notificationOutboxSchema.index({ notificationId: 1, channel: 1 });
+notificationOutboxSchema.index({ notificationId: 1, channel: 1 }, { unique: true });
 notificationOutboxSchema.index({ recipientId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('NotificationOutbox', notificationOutboxSchema);
