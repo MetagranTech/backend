@@ -13781,8 +13781,137 @@ app.get('/api/admin/services/:id/image', authRequired, requireRoles('admin'), as
 
 // List All Services (Admin-Only: returns both visible and hidden services)
 app.get('/api/admin/services', authRequired, requireRoles('admin'), async (req, res) => {
-  const { search, category, status, sort } = req.query;
-  const existing = await Service.findOne({ name: name.trim() });
+  try {
+    const { search, category, status, sort } = req.query;
+    const filter = {};
+    if (category && category !== 'all') {
+      filter.category = String(category).trim();
+    }
+    if (status === 'visible') {
+      filter.is_visible = { $ne: false };
+      filter.active = { $ne: false };
+    } else if (status === 'hidden') {
+      filter.$or = [{ is_visible: false }, { active: false }];
+    }
+    if (search && String(search).trim()) {
+      const safeRegex = new RegExp(escapeRegex(String(search).trim()), 'i');
+      const searchCond = [{ name: safeRegex }, { shortName: safeRegex }, { category: safeRegex }, { description: safeRegex }];
+      if (filter.$or) {
+        filter.$and = [{ $or: filter.$or }, { $or: searchCond }];
+        delete filter.$or;
+      } else {
+        filter.$or = searchCond;
+      }
+    }
+
+    let sortSpec = { displayOrder: 1, createdAt: 1 };
+    if (sort === 'name') sortSpec = { name: 1 };
+    else if (sort === 'price_asc' || sort === 'priceAsc') sortSpec = { finalPrice: 1, priceNum: 1 };
+    else if (sort === 'price_desc' || sort === 'priceDesc') sortSpec = { finalPrice: -1, priceNum: -1 };
+    else if (sort === 'newest') sortSpec = { createdAt: -1 };
+
+    const [services, categories] = await Promise.all([
+      Service.find(filter).sort(sortSpec).lean(),
+      Category.find({}).sort({ displayOrder: 1, name: 1 }).lean(),
+    ]);
+
+    const ratingsMap = await computeAuthoritativeServiceRatingsMap(services);
+    const formattedServices = services.map(s => {
+      const stats = ratingsMap.get(s._id.toString()) || { ratingAvg: null, ratingCount: 0 };
+      const isVisible = s.is_visible !== false && s.active !== false;
+      return {
+        _id: s._id.toString(),
+        id: s.customId || s.slug || s._id.toString(),
+        customId: s.customId,
+        name: s.name,
+        shortName: s.shortName || s.name,
+        slug: s.slug,
+        category: s.category,
+        icon: s.icon || '🛠️',
+        image: s.image || s.imageUrl || (s.images && s.images[0]) || '',
+        imageUrl: s.imageUrl || s.image || (s.images && s.images[0]) || '',
+        imagePublicId: s.imagePublicId || s.cloudinaryPublicId || '',
+        cloudinaryPublicId: s.cloudinaryPublicId || s.imagePublicId || '',
+        images: Array.isArray(s.images) ? s.images : [],
+        priceStart: s.priceStart || `₹${s.finalPrice || s.priceNum || 0}`,
+        priceNum: s.priceNum ?? s.finalPrice ?? 0,
+        discount: s.discount || 0,
+        finalPrice: s.finalPrice ?? s.priceNum ?? 0,
+        deepInspectionExtra: typeof s.deepInspectionExtra === 'number' ? s.deepInspectionExtra : 300,
+        packages: Array.isArray(s.packages) ? s.packages : [],
+        priceUnit: s.priceUnit || 'per service',
+        minCharge: s.minCharge || 0,
+        badge: s.badge || (s.popular ? 'POPULAR' : 'PRO'),
+        highlights: Array.isArray(s.highlights) ? s.highlights : [],
+        features: Array.isArray(s.features) ? s.features : [],
+        inclusions: Array.isArray(s.inclusions) ? s.inclusions : [],
+        exclusions: Array.isArray(s.exclusions) ? s.exclusions : [],
+        instructions: s.instructions || '',
+        requirements: s.requirements || '',
+        duration: s.duration || '45 mins',
+        durationMinutes: s.durationMinutes || 45,
+        displayOrder: s.displayOrder || 0,
+        popular: Boolean(s.popular),
+        featured: Boolean(s.featured),
+        is_visible: isVisible,
+        active: isVisible,
+        ratingAvg: stats.ratingAvg,
+        ratingCount: stats.ratingCount,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+      };
+    });
+
+    return res.json({
+      success: true,
+      services: formattedServices,
+      categories,
+      total: formattedServices.length,
+    });
+  } catch (err) {
+    console.error('[Admin Services List Error]:', err.message);
+    return res.status(500).json({ error: 'Unable to load services catalog.' });
+  }
+});
+
+// Create New Service (Admin-Only)
+app.post('/api/admin/services', authRequired, requireRoles('admin'), async (req, res) => {
+  const {
+    name,
+    shortName,
+    category,
+    description,
+    detailedDescription,
+    icon,
+    imageUrl,
+    images,
+    priceStart,
+    priceNum,
+    discount,
+    finalPrice,
+    priceUnit,
+    minCharge,
+    badge,
+    highlights,
+    features,
+    inclusions,
+    exclusions,
+    instructions,
+    requirements,
+    duration,
+    durationMinutes,
+    displayOrder,
+    popular,
+    featured,
+    is_visible,
+    active,
+  } = req.body || {};
+
+  if (!name || !String(name).trim() || !category || !String(category).trim()) {
+    return res.status(400).json({ error: 'Service name and category are required.' });
+  }
+
+  const existing = await Service.findOne({ name: String(name).trim() });
   if (existing) return res.status(409).json({ error: 'A service with this name already exists.' });
 
   const numVal = parseInt(String(priceNum || req.body.basePrice || priceStart || '499').replace(/[^0-9]/g, ''), 10);
