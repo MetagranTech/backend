@@ -11628,14 +11628,55 @@ app.get('/api/partner/finance/history', authRequired, requireRoles('worker', 'pa
 
 app.post('/api/partner/finance/settlements', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
   const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+  const workerUser = await findUserByIdOrIdentifier(String(req.auth?.sub || '')).catch(() => null);
+  const partnerName = workerUser?.name || req.auth?.name || partnerId;
   const settlement = await financeService.submitPartnerSettlement(partnerId, {
     amount: req.body?.amount,
     paymentMethod: req.body?.paymentMethod,
     utrReference: req.body?.utrReference,
     paymentProofUrl: req.body?.paymentProofUrl,
+    paymentDate: req.body?.paymentDate,
     notes: req.body?.notes,
     idempotencyKey: req.body?.idempotencyKey,
   });
+
+  // Notify Admins immediately via WebSocket & push/notification feed
+  try {
+    broadcastToAdmins({
+      type: 'COMMISSION_CLAIM_SUBMITTED',
+      settlementId: settlement.settlementId,
+      partnerId,
+      partnerName,
+      amount: settlement.amount,
+      utrReference: settlement.utrReference,
+      notes: settlement.notes,
+      submittedAt: settlement.submittedAt,
+    });
+    const admins = await User.find({ role: 'admin' }).select('_id customId').lean();
+    const seenAdmins = new Set();
+    for (const adm of admins) {
+      const targetId = adm.customId || String(adm._id);
+      if (!targetId || seenAdmins.has(targetId)) continue;
+      seenAdmins.add(targetId);
+      await createAndDispatchNotification({
+        recipientId: targetId,
+        eventId: `evt_comm_claim_${settlement.settlementId}_${targetId}`,
+        type: 'COMMISSION_CLAIM_SUBMITTED',
+        priority: 'IMPORTANT',
+        title: `Commission Payment Claim: ₹${settlement.amount}`,
+        body: `${partnerName} submitted UTR ${settlement.utrReference} (${settlement.notes || 'Pending verification'})`,
+        data: {
+          settlementId: settlement.settlementId,
+          partnerId,
+          amount: String(settlement.amount),
+          utrReference: settlement.utrReference,
+        },
+      }).catch(() => {});
+    }
+  } catch (notifyErr) {
+    console.warn('[Commission Claim Admin Notify Warning]:', notifyErr.message);
+  }
+
   return { success: true, settlement };
 }));
 

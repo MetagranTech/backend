@@ -118,6 +118,7 @@ function getFinanceModels(conn) {
       destinationUpiId: { type: String, default: null },
       destinationPayeeName: { type: String, default: null },
       paymentProofUrl: { type: String, default: null },
+      paymentDate: { type: Date, default: Date.now },
       notes: { type: String, default: '' },
       claimType: { type: String, enum: ['PARTNER_CLAIM', 'ADMIN_RECORDED'], default: 'PARTNER_CLAIM' },
       verifiedAmount: { type: Number, default: null },

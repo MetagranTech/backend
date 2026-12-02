@@ -501,6 +501,7 @@ async function getPartnerFinancialSummary(partnerId) {
     partnerId: pid,
     currency: 'INR',
     totalCodCollected: fromPaise(toPaise(account.totalCodCollected)),
+    totalCustomerOnlinePayments: Math.max(0, fromPaise(toPaise(account.grossEarnings) - toPaise(account.totalCodCollected))),
     grossEarnings: fromPaise(toPaise(account.grossEarnings)),
     netEarnings: fromPaise(toPaise(account.netEarnings)),
     totalCommissionPayable: fromPaise(toPaise(account.totalCommissionPayable)),
@@ -597,7 +598,7 @@ async function getPartnerFinancialHistory(partnerId, { page = 1, limit = 20, sta
   };
 }
 
-async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrReference, paymentProofUrl, notes, idempotencyKey }) {
+async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrReference, paymentProofUrl, paymentDate, notes, idempotencyKey }) {
   const models = getModels();
   const pid = String(partnerId);
   const amt = roundInr(amount);
@@ -671,6 +672,7 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
     destinationUpiId: activeUpi?.upiId || null,
     destinationPayeeName: activeUpi?.payeeName || null,
     paymentProofUrl: paymentProofUrl ? String(paymentProofUrl).trim() : null,
+    paymentDate: paymentDate && !Number.isNaN(Date.parse(String(paymentDate))) ? new Date(String(paymentDate)) : new Date(),
     notes: notes ? String(notes).trim() : '',
     claimType: 'PARTNER_CLAIM',
     status: 'PENDING',
@@ -1727,9 +1729,15 @@ async function getAdminCommissionPaymentsOverview({ search = '', status = 'ALL' 
     getAdminUpiSettings(),
   ]);
 
+  const nameMap = new Map(accounts.map(a => [String(a.partnerId), a.partnerName || '']));
+  const enrichedSettlements = settlements.map(s => ({
+    ...s,
+    partnerName: s.partnerName || nameMap.get(String(s.partnerId)) || '',
+  }));
+
   return {
     accounts,
-    settlements,
+    settlements: enrichedSettlements,
     historicalRazorpayPayments,
     upiSettings,
   };
