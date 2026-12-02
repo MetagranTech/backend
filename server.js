@@ -11475,8 +11475,34 @@ const financeRoute = operation => async (req, res) => {
   }
 };
 
+async function enrichAccountsWithWorkerMetadata(accounts = []) {
+  if (!Array.isArray(accounts) || accounts.length === 0) return accounts;
+  try {
+    const workers = await User.find({ role: { $in: ['worker', 'partner'] } })
+      .select('_id customId name employeeId')
+      .lean();
+    const byId = new Map();
+    for (const w of workers) {
+      if (w._id) byId.set(String(w._id), w);
+      if (w.customId) byId.set(String(w.customId), w);
+    }
+    return accounts.map(acc => {
+      const w = byId.get(String(acc.partnerId));
+      return {
+        ...acc,
+        partnerName: acc.partnerName || w?.name || '',
+        employeeId: acc.employeeId || w?.employeeId || '',
+      };
+    });
+  } catch {
+    return accounts;
+  }
+}
+
 app.get('/api/admin/finance/overview', authRequired, requireRoles('admin'), financeRoute(async () => {
-  return financeService.getAdminFinanceOverview();
+  const result = await financeService.getAdminFinanceOverview();
+  result.partnerAccounts = await enrichAccountsWithWorkerMetadata(result.partnerAccounts);
+  return result;
 }));
 app.get('/api/admin/finance/partners/:partnerId', authRequired, requireRoles('admin'), financeRoute(async req =>
   financeService.getAdminPartnerAccount(req.params.partnerId)

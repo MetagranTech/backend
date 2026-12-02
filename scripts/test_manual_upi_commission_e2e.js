@@ -323,6 +323,28 @@ async function run() {
       sumAfterApp1.data?.outstandingCommission === 243.8
   );
 
+  // 12. Reconciliation verification: stale negative cached account (-80) cannot reduce top Outstanding Commission card
+  await financeService.enqueueCodCollectionEvent({
+    booking: { customId: `BK_MAD_${ts}`, providerId: partnerB.customId, providerName: 'Madhu', service: 'Plumbing', priceNum: 411 },
+    payment: { amount: 411 },
+    collectedBy: partnerB.customId,
+    collectedAt: new Date(),
+  });
+  await financeService.processFinanceOutbox(10);
+  await models.PartnerFinancialAccount.create({
+    partnerId: `STALE_NEG_${ts}`,
+    partnerName: 'Stale Neg Partner',
+    outstandingCommission: -80,
+  });
+  const ovRes = await request('GET', '/api/admin/finance/overview', adminToken);
+  check(
+    '12. Admin overview computes authoritative totalOutstandingCommission (₹82.20) ignoring stale negative cache & flags warning',
+    ovRes.status === 200 &&
+      ovRes.data?.overview?.totalOutstandingCommission === 82.2 &&
+      (ovRes.data?.reconciliation?.warnings?.length || 0) >= 1,
+    JSON.stringify({ ov: ovRes.data?.overview, rec: ovRes.data?.reconciliation })
+  );
+
   await new Promise(resolve => server.close(resolve));
   await disconnectFinanceDb();
   await disconnectDb();

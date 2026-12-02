@@ -717,11 +717,176 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
 
 // ── Admin APIs ────────────────────────────────────────────────────────
 
+async function computeAuthoritativePartnerLedgers(models, accounts) {
+  const [earnings, allSettlements, adjustments, historicalRzp] = await Promise.all([
+    models.PartnerEarning.find({ status: 'EARNED' }).lean(),
+    models.PartnerAdminSettlement.find({}).lean(),
+    models.FinancialAdjustment.find({}).lean(),
+    models.PartnerCommissionPayment.find({ status: 'CAPTURED' }).lean(),
+  ]);
+
+  const byPartner = new Map();
+  const ensure = pid => {
+    const k = String(pid);
+    if (!byPartner.has(k)) {
+      byPartner.set(k, {
+        codPaise: 0,
+        grossPaise: 0,
+        netPaise: 0,
+        generatedPaise: 0,
+        verifiedManualPaise: 0,
+        historicalRzpPaise: 0,
+        creditsPaise: 0,
+        debitsPaise: 0,
+        waiversPaise: 0,
+        correctionsPaise: 0,
+        pendingClaimsCount: 0,
+        pendingClaimsPaise: 0,
+        latestRatePercent: null,
+        latestEarnedAt: null,
+        lastPaymentAt: null,
+      });
+    }
+    return byPartner.get(k);
+  };
+
+  for (const acc of accounts) {
+    ensure(acc.partnerId);
+  }
+
+  for (const e of earnings) {
+    const p = ensure(e.partnerId);
+    p.codPaise += toPaise(e.grossAmount);
+    p.grossPaise += toPaise(e.grossAmount);
+    p.netPaise += toPaise(e.netAmount);
+    p.generatedPaise += toPaise(e.commissionAmount);
+    if (!p.latestEarnedAt || new Date(e.earnedAt) > new Date(p.latestEarnedAt)) {
+      p.latestEarnedAt = e.earnedAt;
+      p.latestRatePercent = roundInr(e.commissionRatePercent);
+    }
+  }
+
+  for (const s of allSettlements) {
+    const p = ensure(s.partnerId);
+    if (s.status === 'APPROVED') {
+      const amtPaise = toPaise(s.verifiedAmount || s.amount);
+      p.verifiedManualPaise += amtPaise;
+      const payDt = s.reviewedAt || s.paymentDate || s.submittedAt;
+      if (payDt && (!p.lastPaymentAt || new Date(payDt) > new Date(p.lastPaymentAt))) {
+        p.lastPaymentAt = payDt;
+      }
+    } else if (s.status === 'PENDING' || s.status === 'INFO_REQUESTED') {
+      p.pendingClaimsCount += 1;
+      p.pendingClaimsPaise += toPaise(s.amount);
+    }
+  }
+
+  for (const r of historicalRzp) {
+    const p = ensure(r.partnerId);
+    p.historicalRzpPaise += toPaise(r.amount);
+    const payDt = r.capturedAt || r.verifiedAt || r.createdAt;
+    if (payDt && (!p.lastPaymentAt || new Date(payDt) > new Date(p.lastPaymentAt))) {
+      p.lastPaymentAt = payDt;
+    }
+  }
+
+  for (const adj of adjustments) {
+    const p = ensure(adj.partnerId);
+    const amtPaise = toPaise(adj.amount);
+    const t = String(adj.type || '').toUpperCase();
+    if (t === 'CREDIT') p.creditsPaise += amtPaise;
+    else if (t === 'DEBIT') p.debitsPaise += amtPaise;
+    else if (t === 'WAIVER') p.waiversPaise += amtPaise;
+    else if (t === 'CORRECTION') p.correctionsPaise += amtPaise;
+  }
+
+  const warnings = [];
+  const enrichedAccounts = accounts.map(acc => {
+    const pid = String(acc.partnerId);
+    const p = ensure(pid);
+
+    // Authoritative formula:
+    // Outstanding = Commission Generated + Debit Adjustments - Verified Payments - Credits - Waivers (- Corrections)
+    const totalPaidPaise = p.verifiedManualPaise + p.historicalRzpPaise;
+    const rawCalculatedOutstandingPaise =
+      p.generatedPaise +
+      p.debitsPaise -
+      totalPaidPaise -
+      p.creditsPaise -
+      p.waiversPaise -
+      p.correctionsPaise;
+
+    const displayedOutstandingPaise = Math.max(0, rawCalculatedOutstandingPaise);
+    const cachedOutstandingPaise = toPaise(acc.outstandingCommission);
+
+    let warningMsg = null;
+    if (rawCalculatedOutstandingPaise < 0) {
+      warningMsg = `Negative calculated outstanding (₹${fromPaise(rawCalculatedOutstandingPaise)}) clamped to ₹0.00.`;
+    } else if (Math.abs(displayedOutstandingPaise - cachedOutstandingPaise) > 1) {
+      warningMsg = `Cached account balance (₹${fromPaise(cachedOutstandingPaise)}) differs from ledger-calculated balance (₹${fromPaise(displayedOutstandingPaise)}).`;
+    }
+
+    if (warningMsg) {
+      warnings.push({
+        partnerId: pid,
+        partnerName: acc.partnerName || pid,
+        cachedOutstanding: fromPaise(cachedOutstandingPaise),
+        calculatedOutstanding: fromPaise(rawCalculatedOutstandingPaise),
+        message: warningMsg,
+      });
+    }
+
+    const outstandingInr = fromPaise(displayedOutstandingPaise);
+    const generatedInr = fromPaise(p.generatedPaise);
+    const paidManualInr = fromPaise(p.verifiedManualPaise);
+    const paidRzpInr = fromPaise(p.historicalRzpPaise);
+    const paidTotalInr = fromPaise(totalPaidPaise);
+
+    let paymentStatus = 'PAID';
+    if (acc.restrictionStatus === 'COMMISSION_PAYMENT_HOLD') {
+      paymentStatus = 'ON_HOLD';
+    } else if (toPaise(acc.overdueCommission) > 0 && outstandingInr > 0) {
+      paymentStatus = 'OVERDUE';
+    } else if (outstandingInr > 0 && paidTotalInr > 0) {
+      paymentStatus = 'PARTIAL';
+    } else if (outstandingInr > 0) {
+      paymentStatus = 'UNPAID';
+    }
+
+    return {
+      ...acc,
+      totalCodCollected: fromPaise(p.codPaise || toPaise(acc.totalCodCollected)),
+      grossEarnings: fromPaise(p.grossPaise || toPaise(acc.grossEarnings)),
+      netEarnings: fromPaise(p.netPaise || toPaise(acc.netEarnings)),
+      totalCommissionPayable: generatedInr,
+      commissionGenerated: generatedInr,
+      commissionPaid: paidTotalInr,
+      manualCommissionPaid: paidManualInr,
+      historicalRazorpayPaid: paidRzpInr,
+      totalCommissionWaived: fromPaise(p.waiversPaise),
+      totalManualCredits: fromPaise(p.creditsPaise),
+      totalManualDebits: fromPaise(p.debitsPaise),
+      totalCorrections: fromPaise(p.correctionsPaise),
+      outstandingCommission: outstandingInr,
+      rawCalculatedOutstanding: fromPaise(rawCalculatedOutstandingPaise),
+      cachedOutstandingCommission: fromPaise(cachedOutstandingPaise),
+      pendingSettlementsCount: p.pendingClaimsCount,
+      pendingSettlementsAmount: fromPaise(p.pendingClaimsPaise),
+      latestCommissionRatePercent: p.latestRatePercent,
+      lastPaymentAt: p.lastPaymentAt || acc.lastPaymentAt || null,
+      paymentStatus,
+      reconciliationWarning: warningMsg,
+    };
+  });
+
+  return { enrichedAccounts, warnings };
+}
+
 async function getAdminFinanceOverview() {
   const models = getModels();
   const [accounts, pendingSettlements, approvedSettlements, activeCommission, pendingOutboxCount, financeRecordCounts] = await Promise.all([
     models.PartnerFinancialAccount.find({}).sort({ outstandingCommission: -1 }).lean(),
-    models.PartnerAdminSettlement.find({ status: 'PENDING' }).sort({ submittedAt: -1 }).lean(),
+    models.PartnerAdminSettlement.find({ status: { $in: ['PENDING', 'INFO_REQUESTED'] } }).sort({ submittedAt: -1 }).lean(),
     models.PartnerAdminSettlement.find({ status: 'APPROVED' }).sort({ reviewedAt: -1 }).limit(50).lean(),
     getActiveCommissionConfig(new Date(), { bootstrap: false }),
     FinanceOutbox.countDocuments({ status: { $in: ['PENDING', 'FAILED'] } }),
@@ -736,26 +901,64 @@ async function getAdminFinanceOverview() {
     ]),
   ]);
 
-  const totals = accounts.reduce(
+  const { enrichedAccounts, warnings } = await computeAuthoritativePartnerLedgers(models, accounts);
+
+  const totalsPaise = enrichedAccounts.reduce(
     (acc, a) => {
-      acc.totalCodCollected = roundInr(acc.totalCodCollected + (a.totalCodCollected || 0));
-      acc.totalGrossEarnings = roundInr(acc.totalGrossEarnings + (a.grossEarnings || 0));
-      acc.totalNetEarnings = roundInr(acc.totalNetEarnings + (a.netEarnings || 0));
-      acc.totalCommissionPayable = roundInr(acc.totalCommissionPayable + (a.totalCommissionPayable || 0));
-      acc.totalCommissionReceived = roundInr(acc.totalCommissionReceived + (a.commissionPaid || 0));
-      acc.totalOutstandingCommission = roundInr(acc.totalOutstandingCommission + (a.outstandingCommission || 0));
-      acc.totalApprovedSettlementsAmount = roundInr(acc.totalApprovedSettlementsAmount + (a.totalSettlements || 0));
+      acc.cod += toPaise(a.totalCodCollected);
+      acc.gross += toPaise(a.grossEarnings);
+      acc.net += toPaise(a.netEarnings);
+      acc.generated += toPaise(a.commissionGenerated);
+      acc.manualPaid += toPaise(a.manualCommissionPaid);
+      acc.rzpPaid += toPaise(a.historicalRazorpayPaid);
+      acc.totalPaid += toPaise(a.commissionPaid);
+      acc.credits += toPaise(a.totalManualCredits);
+      acc.debits += toPaise(a.totalManualDebits);
+      acc.waivers += toPaise(a.totalCommissionWaived);
+      acc.corrections += toPaise(a.totalCorrections);
+      acc.rawOutstanding += toPaise(a.rawCalculatedOutstanding);
+      acc.displayedOutstanding += toPaise(a.outstandingCommission);
       return acc;
     },
     {
-      totalCodCollected: 0,
-      totalGrossEarnings: 0,
-      totalNetEarnings: 0,
-      totalCommissionPayable: 0,
-      totalCommissionReceived: 0,
-      totalOutstandingCommission: 0,
-      totalApprovedSettlementsAmount: 0,
+      cod: 0,
+      gross: 0,
+      net: 0,
+      generated: 0,
+      manualPaid: 0,
+      rzpPaid: 0,
+      totalPaid: 0,
+      credits: 0,
+      debits: 0,
+      waivers: 0,
+      corrections: 0,
+      rawOutstanding: 0,
+      displayedOutstanding: 0,
     }
+  );
+
+  const totals = {
+    totalCodCollected: fromPaise(totalsPaise.cod),
+    totalGrossEarnings: fromPaise(totalsPaise.gross),
+    totalNetEarnings: fromPaise(totalsPaise.net),
+    totalCommissionPayable: fromPaise(totalsPaise.generated),
+    totalCommissionGenerated: fromPaise(totalsPaise.generated),
+    totalCommissionReceived: fromPaise(totalsPaise.manualPaid),
+    totalHistoricalRazorpayReceived: fromPaise(totalsPaise.rzpPaid),
+    totalOutstandingCommission: fromPaise(totalsPaise.displayedOutstanding),
+    totalApprovedSettlementsAmount: fromPaise(totalsPaise.manualPaid),
+  };
+
+  const formulaCalculatedOutstanding = fromPaise(
+    totalsPaise.generated +
+      totalsPaise.debits -
+      totalsPaise.totalPaid -
+      totalsPaise.credits -
+      totalsPaise.waivers -
+      totalsPaise.corrections
+  );
+  const reconciliationDifference = fromPaise(
+    toPaise(formulaCalculatedOutstanding) - totalsPaise.displayedOutstanding
   );
 
   return {
@@ -765,11 +968,25 @@ async function getAdminFinanceOverview() {
       ...totals,
       pendingSettlementsCount: pendingSettlements.length,
       approvedSettlementsCount: approvedSettlements.length,
-      partnerAccountsCount: accounts.length,
+      partnerAccountsCount: enrichedAccounts.length,
       pendingSyncEventsCount: pendingOutboxCount,
     },
+    reconciliation: {
+      sumCommissionGenerated: fromPaise(totalsPaise.generated),
+      sumVerifiedManualPayments: fromPaise(totalsPaise.manualPaid),
+      sumHistoricalRazorpayPayments: fromPaise(totalsPaise.rzpPaid),
+      sumCredits: fromPaise(totalsPaise.credits),
+      sumDebits: fromPaise(totalsPaise.debits),
+      sumWaivers: fromPaise(totalsPaise.waivers),
+      sumCorrections: fromPaise(totalsPaise.corrections),
+      calculatedOutstanding: formulaCalculatedOutstanding,
+      displayedOutstanding: totals.totalOutstandingCommission,
+      difference: reconciliationDifference,
+      warnings,
+      isBalanced: warnings.length === 0 && Math.abs(reconciliationDifference) < 0.01,
+    },
     commissionConfig: activeCommission,
-    partnerAccounts: accounts,
+    partnerAccounts: enrichedAccounts,
     pendingSettlements,
     recentApprovedSettlements: approvedSettlements,
   };
@@ -778,13 +995,19 @@ async function getAdminFinanceOverview() {
 async function getAdminPartnerAccount(partnerId) {
   const models = getModels();
   const pid = String(partnerId);
-  const account = await models.PartnerFinancialAccount.findOne({ partnerId: pid }).lean();
+  const rawAccount = await models.PartnerFinancialAccount.findOne({ partnerId: pid }).lean();
   const [earnings, settlements, adjustments, ledger] = await Promise.all([
     models.PartnerEarning.find({ partnerId: pid }).sort({ earnedAt: -1 }).limit(100).lean(),
     models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1 }).limit(100).lean(),
     models.FinancialAdjustment.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(100).lean(),
-    models.FinancialLedger.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(150).lean(),
+    models.FinancialLedger.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(200).lean(),
   ]);
+
+  let account = rawAccount;
+  if (rawAccount) {
+    const { enrichedAccounts } = await computeAuthoritativePartnerLedgers(models, [rawAccount]);
+    account = enrichedAccounts[0] || rawAccount;
+  }
 
   return {
     account,
@@ -1722,13 +1945,14 @@ async function getAdminCommissionPaymentsOverview({ search = '', status = 'ALL' 
     ];
   }
 
-  const [accounts, settlements, historicalRazorpayPayments, upiSettings] = await Promise.all([
+  const [rawAccounts, settlements, historicalRazorpayPayments, upiSettings] = await Promise.all([
     models.PartnerFinancialAccount.find({}).sort({ outstandingCommission: -1 }).lean(),
     models.PartnerAdminSettlement.find(settlementFilter).sort({ submittedAt: -1 }).limit(100).lean(),
     models.PartnerCommissionPayment.find({}).sort({ createdAt: -1 }).limit(50).lean(),
     getAdminUpiSettings(),
   ]);
 
+  const { enrichedAccounts: accounts } = await computeAuthoritativePartnerLedgers(models, rawAccounts);
   const nameMap = new Map(accounts.map(a => [String(a.partnerId), a.partnerName || '']));
   const enrichedSettlements = settlements.map(s => ({
     ...s,
