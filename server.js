@@ -11975,6 +11975,92 @@ app.post('/api/admin/finance/reconcile', authRequired, requireRoles('admin'), fi
   result: await financeService.reconcileFinanceDatabase({ BookingModel: Booking, PaymentModel: Payment }),
 })));
 
+async function resolveAuthenticatedPartnerFinanceId(req) {
+  const authSub = String(req.auth?.sub || '').trim();
+  if (!authSub) {
+    const err = new Error('Partner identity is required.');
+    err.status = 401;
+    throw err;
+  }
+  const user = await findUserByIdOrIdentifier(authSub).catch(() => null);
+  const candidates = [authSub];
+  if (user?.customId && String(user.customId).trim() !== authSub) {
+    candidates.push(String(user.customId).trim());
+  }
+  const { getFinanceConnection } = require('./src/financeDb');
+  const { getFinanceModels } = require('./src/models/financeModels');
+  const { PartnerFinancialAccount } = getFinanceModels(getFinanceConnection());
+  const existing = await PartnerFinancialAccount.findOne({ partnerId: { $in: candidates } })
+    .select('partnerId')
+    .lean();
+  return existing?.partnerId || authSub;
+}
+
+app.get('/api/partner/finance/summary', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
+  const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+  return financeService.getPartnerFinancialSummary(partnerId);
+}));
+
+app.get('/api/partner/finance/history', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
+  const { page, limit, startDate, endDate } = req.query;
+
+  let pageNum = 1;
+  if (page !== undefined && String(page).trim() !== '') {
+    if (!/^\d+$/.test(String(page).trim()) || Number(page) < 1) {
+      const err = new Error('Invalid page parameter. Must be a positive integer.');
+      err.status = 400;
+      err.code = 'INVALID_PAGINATION';
+      throw err;
+    }
+    pageNum = Number(page);
+  }
+
+  let limitNum = 20;
+  if (limit !== undefined && String(limit).trim() !== '') {
+    if (!/^\d+$/.test(String(limit).trim()) || Number(limit) < 1 || Number(limit) > 100) {
+      const err = new Error('Invalid limit parameter. Must be an integer between 1 and 100.');
+      err.status = 400;
+      err.code = 'INVALID_PAGINATION';
+      throw err;
+    }
+    limitNum = Number(limit);
+  }
+
+  if (startDate !== undefined && String(startDate).trim() !== '' && Number.isNaN(Date.parse(String(startDate)))) {
+    const err = new Error('Invalid startDate parameter.');
+    err.status = 400;
+    err.code = 'INVALID_DATE_FILTER';
+    throw err;
+  }
+  if (endDate !== undefined && String(endDate).trim() !== '' && Number.isNaN(Date.parse(String(endDate)))) {
+    const err = new Error('Invalid endDate parameter.');
+    err.status = 400;
+    err.code = 'INVALID_DATE_FILTER';
+    throw err;
+  }
+
+  const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+  return financeService.getPartnerFinancialHistory(partnerId, {
+    page: pageNum,
+    limit: limitNum,
+    startDate: startDate ? String(startDate).trim() : undefined,
+    endDate: endDate ? String(endDate).trim() : undefined,
+  });
+}));
+
+app.post('/api/partner/finance/settlements', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
+  const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+  const settlement = await financeService.submitPartnerSettlement(partnerId, {
+    amount: req.body?.amount,
+    paymentMethod: req.body?.paymentMethod,
+    utrReference: req.body?.utrReference,
+    paymentProofUrl: req.body?.paymentProofUrl,
+    notes: req.body?.notes,
+    idempotencyKey: req.body?.idempotencyKey,
+  });
+  return { success: true, settlement };
+}));
+
 // Requeue only records with evidence of rejection by the retired OneSignal provider.
 // The existing outbox identity is preserved, preventing duplicate notifications.
 app.post('/api/admin/notifications/outbox/requeue-obsolete-provider', authRequired, requireRoles('admin'), async (req, res) => {
