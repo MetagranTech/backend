@@ -15,6 +15,9 @@ function getFinanceModels(conn) {
       FinancialAdjustment: conn.models.FinancialAdjustment,
       FinancialLedger: conn.models.FinancialLedger,
       FinancialAuditLog: conn.models.FinancialAuditLog,
+      PartnerCommissionPayment: conn.models.PartnerCommissionPayment,
+      CommissionWebhookEvent: conn.models.CommissionWebhookEvent,
+      AdminUpiSettings: conn.models.AdminUpiSettings,
     };
   }
 
@@ -33,6 +36,23 @@ function getFinanceModels(conn) {
       totalSettlements: { type: Number, default: 0 },
       pendingSettlementsCount: { type: Number, default: 0 },
       completedCodBookingsCount: { type: Number, default: 0 },
+      totalCommissionWaived: { type: Number, default: 0 },
+      totalManualCredits: { type: Number, default: 0 },
+      totalManualDebits: { type: Number, default: 0 },
+      overdueCommission: { type: Number, default: 0 },
+      oldestUnpaidCommissionAt: { type: Date, default: null },
+      restrictionStatus: {
+        type: String,
+        enum: ['ACTIVE', 'COMMISSION_PAYMENT_HOLD'],
+        default: 'ACTIVE',
+        index: true,
+      },
+      restrictionReason: { type: String, default: null },
+      restrictedAt: { type: Date, default: null },
+      restrictionOverriddenBy: { type: String, default: null },
+      restrictionOverriddenAt: { type: Date, default: null },
+      restrictionOverrideReason: { type: String, default: null },
+      lastPaymentAt: { type: Date, default: null },
       lastReconciledAt: { type: Date, default: null },
     },
     { timestamps: true }
@@ -94,9 +114,14 @@ function getFinanceModels(conn) {
       currency: { type: String, default: 'INR' },
       paymentMethod: { type: String, enum: ['UPI', 'GPAY', 'BANK_TRANSFER'], required: true },
       utrReference: { type: String, required: true },
+      utrReferenceNormalized: { type: String, index: true, default: null },
       paymentProofUrl: { type: String, default: null },
       notes: { type: String, default: '' },
-      status: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED'], default: 'PENDING', index: true },
+      claimType: { type: String, enum: ['PARTNER_CLAIM', 'ADMIN_RECORDED'], default: 'PARTNER_CLAIM' },
+      verifiedAmount: { type: Number, default: null },
+      adminNote: { type: String, default: null },
+      infoRequestMessage: { type: String, default: null },
+      status: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED', 'INFO_REQUESTED'], default: 'PENDING', index: true },
       submittedAt: { type: Date, default: Date.now, index: true },
       reviewedBy: { type: String, default: null },
       reviewedAt: { type: Date, default: null },
@@ -110,7 +135,7 @@ function getFinanceModels(conn) {
       adjustmentId: { type: String, required: true, unique: true, index: true },
       idempotencyKey: { type: String, required: true, unique: true, index: true },
       partnerId: { type: String, required: true, index: true },
-      type: { type: String, enum: ['CREDIT', 'DEBIT'], required: true },
+      type: { type: String, enum: ['CREDIT', 'DEBIT', 'WAIVER', 'CORRECTION'], required: true },
       amount: { type: Number, required: true, min: 0.01 },
       currency: { type: String, default: 'INR' },
       reason: { type: String, required: true },
@@ -138,6 +163,12 @@ function getFinanceModels(conn) {
           'COMMISSION_ACCRUED',
           'PARTNER_NET_EARNING',
           'SETTLEMENT_APPROVED',
+          'COMMISSION_PAYMENT_UPI',
+          'COMMISSION_PAYMENT_RAZORPAY',
+          'COMMISSION_WAIVER',
+          'COMMISSION_CORRECTION',
+          'COMMISSION_CLAIM_SUBMITTED',
+          'COMMISSION_CLAIM_REJECTED',
           'ADJUSTMENT_CREDIT',
           'ADJUSTMENT_DEBIT',
           'REVERSAL',
@@ -177,6 +208,64 @@ function getFinanceModels(conn) {
     { timestamps: true }
   );
 
+  const partnerCommissionPaymentSchema = new mongoose.Schema(
+    {
+      transactionId: { type: String, required: true, unique: true, index: true },
+      idempotencyKey: { type: String, unique: true, sparse: true, index: true },
+      partnerId: { type: String, required: true, index: true },
+      partnerName: { type: String, default: '' },
+      razorpayOrderId: { type: String, required: true, unique: true, index: true },
+      razorpayPaymentId: { type: String, default: null, index: true },
+      amountPaise: { type: Number, required: true, min: 1 },
+      amount: { type: Number, required: true, min: 0.01 },
+      currency: { type: String, default: 'INR' },
+      paymentMode: { type: String, enum: ['test', 'live'], required: true, index: true },
+      status: {
+        type: String,
+        enum: ['CREATED', 'PENDING', 'AUTHORIZED', 'CAPTURED', 'FAILED', 'CANCELLED', 'REFUNDED'],
+        default: 'CREATED',
+        index: true,
+      },
+      method: { type: String, default: null },
+      commissionReference: { type: String, required: true },
+      webhookEventIds: { type: [String], default: [] },
+      failureReason: { type: String, default: null },
+      verifiedAt: { type: Date, default: null },
+      capturedAt: { type: Date, default: null },
+      metadata: { type: mongoose.Schema.Types.Mixed, default: {} },
+    },
+    { timestamps: true }
+  );
+
+  const commissionWebhookEventSchema = new mongoose.Schema(
+    {
+      eventId: { type: String, required: true, unique: true, index: true },
+      eventType: { type: String, required: true, index: true },
+      orderId: { type: String, default: null, index: true },
+      paymentId: { type: String, default: null, index: true },
+      paymentMode: { type: String, default: 'unknown' },
+      status: { type: String, enum: ['IN_FLIGHT', 'PROCESSED', 'IGNORED', 'FAILED'], default: 'IN_FLIGHT' },
+      errorMessage: { type: String, default: null },
+      processedAt: { type: Date, default: null },
+    },
+    { timestamps: true }
+  );
+
+  const adminUpiSettingsSchema = new mongoose.Schema(
+    {
+      settingsId: { type: String, required: true, unique: true, default: 'default' },
+      upiId: { type: String, default: '' },
+      payeeName: { type: String, default: '' },
+      paymentPhone: { type: String, default: '' },
+      qrImageUrl: { type: String, default: '' },
+      instructions: { type: String, default: 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.' },
+      paymentDeadlineDays: { type: Number, default: 7, min: 1, max: 90 },
+      gracePeriodDays: { type: Number, default: 3, min: 0, max: 60 },
+      updatedBy: { type: String, default: 'system' },
+    },
+    { timestamps: true }
+  );
+
   return {
     PartnerFinancialAccount: conn.model('PartnerFinancialAccount', partnerFinancialAccountSchema),
     PartnerEarning: conn.model('PartnerEarning', partnerEarningSchema),
@@ -186,6 +275,9 @@ function getFinanceModels(conn) {
     FinancialAdjustment: conn.model('FinancialAdjustment', financialAdjustmentSchema),
     FinancialLedger: conn.model('FinancialLedger', financialLedgerSchema),
     FinancialAuditLog: conn.model('FinancialAuditLog', financialAuditLogSchema),
+    PartnerCommissionPayment: conn.model('PartnerCommissionPayment', partnerCommissionPaymentSchema),
+    CommissionWebhookEvent: conn.model('CommissionWebhookEvent', commissionWebhookEventSchema),
+    AdminUpiSettings: conn.model('AdminUpiSettings', adminUpiSettingsSchema),
   };
 }
 

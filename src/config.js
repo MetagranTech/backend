@@ -84,7 +84,7 @@ module.exports = {
   jwtRefreshSecret: required('JWT_REFRESH_SECRET', 'dev-refresh-secret-change', 32),
   jwtAccessTtl: process.env.JWT_ACCESS_TTL || '15m',
   jwtRefreshTtl: process.env.JWT_REFRESH_TTL || '14d',
-  paymentWebhookSecret: required('PAYMENT_WEBHOOK_SECRET', 'dev-payment-webhook-secret', 16),
+  paymentWebhookSecret: (process.env.PAYMENT_WEBHOOK_SECRET || '').trim(),
   // Initial admin bootstrapping is optional in production.
   // When omitted or set to development defaults, existing admin accounts in MongoDB are preserved and startup succeeds normally.
   adminBootstrapEmail: (() => {
@@ -161,6 +161,10 @@ module.exports = {
   // =========================================
   resendApiKey: (process.env.RESEND_API_KEY || '').trim(),
   resendFromEmail: (process.env.RESEND_FROM_EMAIL || 'HomeStepIn <onboarding@resend.dev>').trim(),
+
+  // =========================================
+  // Payment Policy (Cash on Delivery + Manual Admin UPI Commission)
+  // =========================================
 
   // =========================================
   // Dedicated Firebase Cloud Messaging (FCM HTTP v1) Configuration

@@ -9,6 +9,18 @@ function roundInr(value) {
   return Math.round((num + Number.EPSILON) * 100) / 100;
 }
 
+function toPaise(amountInr) {
+  const num = Number(amountInr);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num * 100);
+}
+
+function fromPaise(paise) {
+  const num = Number(paise);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num) / 100;
+}
+
 function genId(prefix) {
   return `${prefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 }
@@ -471,28 +483,64 @@ async function reconcileFinanceDatabase({ BookingModel, PaymentModel }) {
 async function getPartnerFinancialSummary(partnerId) {
   const models = getModels();
   const pid = String(partnerId);
-  const account = await getOrCreatePartnerAccount(models, pid);
-  const activeCommission = await getActiveCommissionConfig();
-  const pendingSettlements = await models.PartnerAdminSettlement.countDocuments({
-    partnerId: pid,
-    status: 'PENDING',
-  });
+  const [account, activeCommission, pendingSettlementDocs, upiSettings] = await Promise.all([
+    getOrCreatePartnerAccount(models, pid),
+    getActiveCommissionConfig(),
+    models.PartnerAdminSettlement.find({
+      partnerId: pid,
+      status: { $in: ['PENDING', 'INFO_REQUESTED'] },
+    })
+      .select('amount')
+      .lean(),
+    models.AdminUpiSettings.findOne({ settingsId: 'default' }).lean(),
+  ]);
+
+  const pendingVerificationPaise = pendingSettlementDocs.reduce((sum, s) => sum + toPaise(s.amount), 0);
 
   return {
     partnerId: pid,
     currency: 'INR',
-    totalCodCollected: roundInr(account.totalCodCollected),
-    grossEarnings: roundInr(account.grossEarnings),
-    netEarnings: roundInr(account.netEarnings),
-    totalCommissionPayable: roundInr(account.totalCommissionPayable),
-    commissionPaid: roundInr(account.commissionPaid),
-    outstandingCommission: roundInr(account.outstandingCommission),
-    totalAdjustments: roundInr(account.totalAdjustments),
-    totalSettlements: roundInr(account.totalSettlements),
-    pendingSettlementsCount: pendingSettlements,
+    totalCodCollected: fromPaise(toPaise(account.totalCodCollected)),
+    grossEarnings: fromPaise(toPaise(account.grossEarnings)),
+    netEarnings: fromPaise(toPaise(account.netEarnings)),
+    totalCommissionPayable: fromPaise(toPaise(account.totalCommissionPayable)),
+    totalCommissionGenerated: fromPaise(toPaise(account.totalCommissionPayable)),
+    commissionPaid: fromPaise(toPaise(account.commissionPaid)),
+    outstandingCommission: Math.max(0, fromPaise(toPaise(account.outstandingCommission))),
+    pendingVerificationAmount: fromPaise(pendingVerificationPaise),
+    overdueCommission: Math.max(0, fromPaise(toPaise(account.overdueCommission))),
+    totalCommissionWaived: fromPaise(toPaise(account.totalCommissionWaived)),
+    totalAdjustments: fromPaise(toPaise(account.totalAdjustments)),
+    totalSettlements: fromPaise(toPaise(account.totalSettlements)),
+    pendingSettlementsCount: pendingSettlementDocs.length,
     completedCodBookingsCount: account.completedCodBookingsCount || 0,
     currentCommissionRatePercent: roundInr(activeCommission.ratePercent),
+    restrictionStatus: account.restrictionStatus || 'ACTIVE',
+    restrictionReason: account.restrictionReason || null,
+    restrictedAt: account.restrictedAt || null,
+    lastPaymentAt: account.lastPaymentAt || null,
     lastReconciledAt: account.lastReconciledAt,
+    upiSettings: upiSettings
+      ? {
+          upiId: upiSettings.upiId || '',
+          payeeName: upiSettings.payeeName || '',
+          paymentPhone: upiSettings.paymentPhone || '',
+          qrImageUrl: upiSettings.qrImageUrl || '',
+          instructions: upiSettings.instructions || '',
+          paymentDeadlineDays: upiSettings.paymentDeadlineDays ?? 7,
+          gracePeriodDays: upiSettings.gracePeriodDays ?? 3,
+          configured: Boolean(upiSettings.upiId && String(upiSettings.upiId).trim()),
+        }
+      : {
+          upiId: '',
+          payeeName: '',
+          paymentPhone: '',
+          qrImageUrl: '',
+          instructions: 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.',
+          paymentDeadlineDays: 7,
+          gracePeriodDays: 3,
+          configured: false,
+        },
   };
 }
 
@@ -580,9 +628,23 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
   }
 
   const account = await getOrCreatePartnerAccount(models, pid);
-  if (amt > roundInr(account.outstandingCommission) + 0.01) {
-    const err = new Error(`Settlement amount (₹${amt}) exceeds your outstanding commission balance (₹${roundInr(account.outstandingCommission)}).`);
+  const outstandingPaise = toPaise(account.outstandingCommission);
+  const claimPaise = toPaise(amt);
+  if (claimPaise > outstandingPaise + 1) {
+    const err = new Error(`Settlement amount (₹${amt}) exceeds your outstanding commission balance (₹${fromPaise(outstandingPaise)}).`);
     err.status = 400;
+    throw err;
+  }
+
+  const utrNormalized = utr.toUpperCase();
+  const duplicateUtr = await models.PartnerAdminSettlement.findOne({
+    utrReferenceNormalized: utrNormalized,
+    status: { $in: ['PENDING', 'APPROVED', 'INFO_REQUESTED'] },
+  }).lean();
+  if (duplicateUtr) {
+    const err = new Error(`UTR / reference "${utr}" has already been submitted or verified.`);
+    err.status = 409;
+    err.code = 'DUPLICATE_UTR';
     throw err;
   }
 
@@ -591,12 +653,14 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
     settlementId: genId('settle'),
     idempotencyKey: idempotencyKey ? String(idempotencyKey) : undefined,
     partnerId: pid,
-    amount: amt,
+    amount: fromPaise(claimPaise),
     currency: 'INR',
     paymentMethod: method,
     utrReference: utr,
+    utrReferenceNormalized: utrNormalized,
     paymentProofUrl: paymentProofUrl ? String(paymentProofUrl).trim() : null,
     notes: notes ? String(notes).trim() : '',
+    claimType: 'PARTNER_CLAIM',
     status: 'PENDING',
     submittedAt: new Date(),
   });
@@ -606,6 +670,23 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
     { $inc: { pendingSettlementsCount: 1 } }
   );
 
+  await models.FinancialLedger.create({
+    ledgerId: genId('led'),
+    eventId: `claim_sub_${settlement.settlementId}`,
+    partnerId: pid,
+    settlementId: settlement.settlementId,
+    entryType: 'COMMISSION_CLAIM_SUBMITTED',
+    direction: 'CREDIT',
+    amount: fromPaise(claimPaise),
+    currency: 'INR',
+    balanceBefore: fromPaise(outstandingPaise),
+    balanceAfter: fromPaise(outstandingPaise),
+    description: `Partner submitted ${method} payment claim (UTR: ${utr}) — awaiting Admin verification`,
+    actorId: pid,
+    actorRole: 'worker',
+    metadata: { utrReference: utr, paymentMethod: method },
+  });
+
   await models.FinancialAuditLog.create({
     auditId: genId('faud'),
     action: 'SETTLEMENT_SUBMITTED',
@@ -613,7 +694,7 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
     actorRole: 'worker',
     partnerId: pid,
     settlementId: settlement.settlementId,
-    amount: amt,
+    amount: fromPaise(claimPaise),
     afterState: { status: 'PENDING', paymentMethod: method, utrReference: utr },
   });
 
@@ -744,11 +825,26 @@ async function reviewSettlement(settlementId, { action, adminId, reason }) {
   }
 
   const account = await getOrCreatePartnerAccount(models, locked.partnerId);
-  const beforeOutstanding = roundInr(account.outstandingCommission);
+  const beforeOutstandingPaise = toPaise(account.outstandingCommission);
+  const beforeOutstanding = fromPaise(beforeOutstandingPaise);
 
   if (act === 'APPROVE') {
-    const amt = roundInr(locked.amount);
-    const afterOutstanding = roundInr(Math.max(0, beforeOutstanding - amt));
+    const verifiedAmtPaise = toPaise(locked.verifiedAmount || locked.amount);
+    const afterOutstandingPaise = Math.max(0, beforeOutstandingPaise - verifiedAmtPaise);
+    const afterOutstanding = fromPaise(afterOutstandingPaise);
+    const amt = fromPaise(verifiedAmtPaise);
+
+    const setFields = {
+      outstandingCommission: afterOutstanding,
+      overdueCommission: afterOutstanding <= 0 ? 0 : Math.min(fromPaise(toPaise(account.overdueCommission)), afterOutstanding),
+      lastPaymentAt: new Date(),
+      lastReconciledAt: new Date(),
+    };
+    if (afterOutstanding <= 0 && account.restrictionStatus === 'COMMISSION_PAYMENT_HOLD') {
+      setFields.restrictionStatus = 'ACTIVE';
+      setFields.restrictionReason = null;
+      setFields.restrictedAt = null;
+    }
 
     await models.PartnerFinancialAccount.updateOne(
       { partnerId: locked.partnerId },
@@ -758,10 +854,7 @@ async function reviewSettlement(settlementId, { action, adminId, reason }) {
           totalSettlements: amt,
           pendingSettlementsCount: -1,
         },
-        $set: {
-          outstandingCommission: afterOutstanding,
-          lastReconciledAt: new Date(),
-        },
+        $set: setFields,
       }
     );
 
@@ -770,13 +863,13 @@ async function reviewSettlement(settlementId, { action, adminId, reason }) {
       eventId: `settle_app_${locked.settlementId}`,
       partnerId: locked.partnerId,
       settlementId: locked.settlementId,
-      entryType: 'SETTLEMENT_APPROVED',
+      entryType: 'COMMISSION_PAYMENT_UPI',
       direction: 'CREDIT',
       amount: amt,
       currency: 'INR',
       balanceBefore: beforeOutstanding,
       balanceAfter: afterOutstanding,
-      description: `Admin approved partner settlement ${locked.settlementId} (${locked.paymentMethod}, Ref: ${locked.utrReference})`,
+      description: `Admin verified partner ${locked.paymentMethod} payment ${locked.settlementId} (UTR: ${locked.utrReference})`,
       actorId: String(adminId),
       actorRole: 'admin',
       metadata: { utrReference: locked.utrReference, paymentMethod: locked.paymentMethod },
@@ -798,6 +891,23 @@ async function reviewSettlement(settlementId, { action, adminId, reason }) {
       { partnerId: locked.partnerId },
       { $inc: { pendingSettlementsCount: -1 } }
     );
+
+    await models.FinancialLedger.create({
+      ledgerId: genId('led'),
+      eventId: `claim_rej_${locked.settlementId}`,
+      partnerId: locked.partnerId,
+      settlementId: locked.settlementId,
+      entryType: 'COMMISSION_CLAIM_REJECTED',
+      direction: 'DEBIT',
+      amount: roundInr(locked.amount),
+      currency: 'INR',
+      balanceBefore: beforeOutstanding,
+      balanceAfter: beforeOutstanding,
+      description: `Admin rejected partner payment claim ${locked.settlementId}: ${locked.rejectionReason}`,
+      actorId: String(adminId),
+      actorRole: 'admin',
+      metadata: { utrReference: locked.utrReference, rejectionReason: locked.rejectionReason },
+    });
 
     await models.FinancialAuditLog.create({
       auditId: genId('faud'),
@@ -928,8 +1038,675 @@ async function createAdminAdjustment({ partnerId, type, amount, reason, adminId,
   return adjustment;
 }
 
+// ── Manual Admin UPI Settings, Direct Payments, Waivers & Restrictions ──
+
+function formatPublicUpiSettings(doc) {
+  if (!doc) {
+    return {
+      upiId: '',
+      payeeName: '',
+      paymentPhone: '',
+      qrImageUrl: '',
+      instructions: 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.',
+      paymentDeadlineDays: 7,
+      gracePeriodDays: 3,
+      configured: false,
+      updatedAt: null,
+    };
+  }
+  return {
+    upiId: doc.upiId || '',
+    payeeName: doc.payeeName || '',
+    paymentPhone: doc.paymentPhone || '',
+    qrImageUrl: doc.qrImageUrl || '',
+    instructions: doc.instructions || '',
+    paymentDeadlineDays: doc.paymentDeadlineDays ?? 7,
+    gracePeriodDays: doc.gracePeriodDays ?? 3,
+    configured: Boolean(doc.upiId && String(doc.upiId).trim()),
+    updatedAt: doc.updatedAt || null,
+  };
+}
+
+async function getAdminUpiSettings() {
+  const models = getModels();
+  const doc = await models.AdminUpiSettings.findOne({ settingsId: 'default' }).lean();
+  return formatPublicUpiSettings(doc);
+}
+
+async function getPublicUpiSettingsForPartner() {
+  return getAdminUpiSettings();
+}
+
+async function updateAdminUpiSettings({
+  upiId,
+  payeeName,
+  paymentPhone,
+  qrImageUrl,
+  instructions,
+  paymentDeadlineDays,
+  gracePeriodDays,
+  adminId,
+} = {}) {
+  const models = getModels();
+  const cleanUpi = String(upiId || '').trim();
+  const cleanPayee = String(payeeName || '').trim();
+  if (!cleanUpi || !cleanUpi.includes('@')) {
+    const err = new Error('A valid Admin UPI ID (e.g., name@bank) is required.');
+    err.status = 400;
+    throw err;
+  }
+  if (!cleanPayee) {
+    const err = new Error('Payee / business name is required.');
+    err.status = 400;
+    throw err;
+  }
+
+  const deadline = Math.min(90, Math.max(1, Number(paymentDeadlineDays) || 7));
+  const grace = Math.min(60, Math.max(0, Number(gracePeriodDays) ?? 3));
+
+  const updated = await models.AdminUpiSettings.findOneAndUpdate(
+    { settingsId: 'default' },
+    {
+      $set: {
+        upiId: cleanUpi,
+        payeeName: cleanPayee,
+        paymentPhone: String(paymentPhone || '').trim(),
+        qrImageUrl: String(qrImageUrl || '').trim(),
+        instructions: String(instructions || '').trim() || 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.',
+        paymentDeadlineDays: deadline,
+        gracePeriodDays: grace,
+        updatedBy: String(adminId || 'admin'),
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  ).lean();
+
+  await models.FinancialAuditLog.create({
+    auditId: genId('faud'),
+    action: 'ADMIN_UPI_SETTINGS_UPDATED',
+    actorId: String(adminId || 'admin'),
+    actorRole: 'admin',
+    afterState: {
+      upiId: updated.upiId,
+      payeeName: updated.payeeName,
+      paymentDeadlineDays: updated.paymentDeadlineDays,
+      gracePeriodDays: updated.gracePeriodDays,
+    },
+  });
+
+  return formatPublicUpiSettings(updated);
+}
+
+async function recordAdminCommissionPayment({
+  partnerId,
+  partnerName = '',
+  amount,
+  paymentMethod = 'UPI',
+  utrReference,
+  notes = '',
+  settlementId = null,
+  adminId,
+  idempotencyKey = null,
+} = {}) {
+  const models = getModels();
+  const pid = String(partnerId || '').trim();
+  if (!pid) {
+    const err = new Error('Partner ID is required.');
+    err.status = 400;
+    throw err;
+  }
+
+  const amtPaise = toPaise(amount);
+  if (amtPaise <= 0) {
+    const err = new Error('Received payment amount must be greater than zero.');
+    err.status = 400;
+    throw err;
+  }
+  const amt = fromPaise(amtPaise);
+
+  const method = String(paymentMethod || 'UPI').toUpperCase();
+  if (!['UPI', 'GPAY', 'BANK_TRANSFER'].includes(method)) {
+    const err = new Error('Payment method must be UPI, GPAY, or BANK_TRANSFER.');
+    err.status = 400;
+    throw err;
+  }
+
+  const utr = String(utrReference || '').trim();
+  if (!utr || utr.length < 4) {
+    const err = new Error('A valid UTR / GPay transaction reference is required.');
+    err.status = 400;
+    throw err;
+  }
+  const utrNormalized = utr.toUpperCase();
+
+  if (idempotencyKey) {
+    const existingIdem = await models.PartnerAdminSettlement.findOne({ idempotencyKey: String(idempotencyKey) }).lean();
+    if (existingIdem) {
+      const account = await getOrCreatePartnerAccount(models, pid, partnerName);
+      return { settlement: existingIdem, account, idempotentReplay: true };
+    }
+  }
+
+  const dupFilter = {
+    utrReferenceNormalized: utrNormalized,
+    status: 'APPROVED',
+  };
+  if (settlementId) {
+    dupFilter.settlementId = { $ne: String(settlementId) };
+  }
+  const duplicateUtr = await models.PartnerAdminSettlement.findOne(dupFilter).lean();
+  if (duplicateUtr) {
+    const err = new Error(`UTR "${utr}" has already been confirmed for another payment (${duplicateUtr.settlementId}).`);
+    err.status = 409;
+    err.code = 'DUPLICATE_UTR';
+    throw err;
+  }
+
+  const account = await getOrCreatePartnerAccount(models, pid, partnerName);
+  const beforeOutstandingPaise = toPaise(account.outstandingCommission);
+  if (amtPaise > beforeOutstandingPaise + 1) {
+    const err = new Error(`Received amount (₹${amt}) exceeds partner outstanding commission (₹${fromPaise(beforeOutstandingPaise)}).`);
+    err.status = 400;
+    throw err;
+  }
+
+  let settlementDoc;
+  let wasPendingClaim = false;
+  if (settlementId) {
+    settlementDoc = await models.PartnerAdminSettlement.findOneAndUpdate(
+      {
+        settlementId: String(settlementId),
+        partnerId: pid,
+        status: { $in: ['PENDING', 'INFO_REQUESTED'] },
+      },
+      {
+        $set: {
+          status: 'APPROVED',
+          verifiedAmount: amt,
+          utrReference: utr,
+          utrReferenceNormalized: utrNormalized,
+          adminNote: String(notes || '').trim() || null,
+          reviewedBy: String(adminId),
+          reviewedAt: new Date(),
+        },
+      },
+      { new: true }
+    );
+    if (!settlementDoc) {
+      const existing = await models.PartnerAdminSettlement.findOne({ settlementId: String(settlementId) }).lean();
+      if (!existing) {
+        const err = new Error('Partner payment claim not found.');
+        err.status = 404;
+        throw err;
+      }
+      const err = new Error(`Payment claim has already been ${existing.status.toLowerCase()}. Duplicate confirmation prevented.`);
+      err.status = 409;
+      err.code = 'DUPLICATE_SETTLEMENT_REVIEW';
+      throw err;
+    }
+    wasPendingClaim = true;
+  } else {
+    settlementDoc = await models.PartnerAdminSettlement.create({
+      settlementId: genId('settle'),
+      idempotencyKey: idempotencyKey ? String(idempotencyKey) : undefined,
+      partnerId: pid,
+      amount: amt,
+      verifiedAmount: amt,
+      currency: 'INR',
+      paymentMethod: method,
+      utrReference: utr,
+      utrReferenceNormalized: utrNormalized,
+      notes: String(notes || '').trim(),
+      adminNote: String(notes || '').trim() || null,
+      claimType: 'ADMIN_RECORDED',
+      status: 'APPROVED',
+      submittedAt: new Date(),
+      reviewedBy: String(adminId),
+      reviewedAt: new Date(),
+    });
+  }
+
+  const afterOutstandingPaise = Math.max(0, beforeOutstandingPaise - amtPaise);
+  const beforeOutstanding = fromPaise(beforeOutstandingPaise);
+  const afterOutstanding = fromPaise(afterOutstandingPaise);
+
+  const setFields = {
+    outstandingCommission: afterOutstanding,
+    overdueCommission: afterOutstanding <= 0 ? 0 : Math.min(fromPaise(toPaise(account.overdueCommission)), afterOutstanding),
+    lastPaymentAt: new Date(),
+    lastReconciledAt: new Date(),
+  };
+  if (afterOutstanding <= 0 && account.restrictionStatus === 'COMMISSION_PAYMENT_HOLD') {
+    setFields.restrictionStatus = 'ACTIVE';
+    setFields.restrictionReason = null;
+    setFields.restrictedAt = null;
+  }
+
+  const incFields = {
+    commissionPaid: amt,
+    totalSettlements: amt,
+  };
+  if (wasPendingClaim) {
+    incFields.pendingSettlementsCount = -1;
+  }
+
+  await models.PartnerFinancialAccount.updateOne(
+    { partnerId: pid },
+    { $inc: incFields, $set: setFields }
+  );
+
+  await models.FinancialLedger.create({
+    ledgerId: genId('led'),
+    eventId: `upi_rec_${settlementDoc.settlementId}`,
+    partnerId: pid,
+    settlementId: settlementDoc.settlementId,
+    entryType: 'COMMISSION_PAYMENT_UPI',
+    direction: 'CREDIT',
+    amount: amt,
+    currency: 'INR',
+    balanceBefore: beforeOutstanding,
+    balanceAfter: afterOutstanding,
+    description: `Admin confirmed ${method} commission payment received (UTR: ${utr})`,
+    actorId: String(adminId),
+    actorRole: 'admin',
+    metadata: {
+      utrReference: utr,
+      paymentMethod: method,
+      claimType: settlementDoc.claimType,
+      notes: String(notes || '').trim(),
+    },
+  });
+
+  await models.FinancialAuditLog.create({
+    auditId: genId('faud'),
+    action: 'ADMIN_COMMISSION_PAYMENT_RECORDED',
+    actorId: String(adminId),
+    actorRole: 'admin',
+    partnerId: pid,
+    settlementId: settlementDoc.settlementId,
+    amount: amt,
+    beforeState: { outstandingCommission: beforeOutstanding },
+    afterState: { outstandingCommission: afterOutstanding, utrReference: utr },
+  });
+
+  const updatedAccount = await models.PartnerFinancialAccount.findOne({ partnerId: pid }).lean();
+  return {
+    settlement: settlementDoc.toObject ? settlementDoc.toObject() : settlementDoc,
+    account: updatedAccount,
+    idempotentReplay: false,
+  };
+}
+
+async function requestSettlementInfo({ settlementId, message, adminId }) {
+  const models = getModels();
+  const cleanMsg = String(message || '').trim();
+  if (!cleanMsg || cleanMsg.length < 4) {
+    const err = new Error('Please specify what additional information is required.');
+    err.status = 400;
+    throw err;
+  }
+
+  const updated = await models.PartnerAdminSettlement.findOneAndUpdate(
+    { settlementId: String(settlementId), status: { $in: ['PENDING', 'INFO_REQUESTED'] } },
+    {
+      $set: {
+        status: 'INFO_REQUESTED',
+        infoRequestMessage: cleanMsg,
+        reviewedBy: String(adminId),
+        reviewedAt: new Date(),
+      },
+    },
+    { new: true }
+  ).lean();
+
+  if (!updated) {
+    const err = new Error('Pending payment claim not found.');
+    err.status = 404;
+    throw err;
+  }
+
+  await models.FinancialAuditLog.create({
+    auditId: genId('faud'),
+    action: 'SETTLEMENT_INFO_REQUESTED',
+    actorId: String(adminId),
+    actorRole: 'admin',
+    partnerId: updated.partnerId,
+    settlementId: updated.settlementId,
+    amount: roundInr(updated.amount),
+    afterState: { status: 'INFO_REQUESTED', infoRequestMessage: cleanMsg },
+  });
+
+  return updated;
+}
+
+async function createCommissionWaiverOrAdjustment({ partnerId, type, amount, reason, adminId, idempotencyKey }) {
+  const models = getModels();
+  const pid = String(partnerId || '').trim();
+  const adjType = String(type || '').toUpperCase();
+  if (!['CREDIT', 'DEBIT', 'WAIVER', 'CORRECTION'].includes(adjType)) {
+    const err = new Error('Type must be CREDIT, DEBIT, WAIVER, or CORRECTION.');
+    err.status = 400;
+    throw err;
+  }
+
+  const amtPaise = toPaise(amount);
+  if (amtPaise <= 0) {
+    const err = new Error('Amount must be greater than zero.');
+    err.status = 400;
+    throw err;
+  }
+  const amt = fromPaise(amtPaise);
+
+  const cleanReason = String(reason || '').trim();
+  if (!cleanReason || cleanReason.length < 4) {
+    const err = new Error('A mandatory reason (at least 4 characters) is required.');
+    err.status = 400;
+    throw err;
+  }
+
+  if (idempotencyKey) {
+    const existing = await models.FinancialAdjustment.findOne({ idempotencyKey: String(idempotencyKey) }).lean();
+    if (existing) return existing;
+  }
+
+  const account = await getOrCreatePartnerAccount(models, pid);
+  const beforeOutPaise = toPaise(account.outstandingCommission);
+  const beforeNetPaise = toPaise(account.netEarnings);
+  const beforeOut = fromPaise(beforeOutPaise);
+  const beforeNet = fromPaise(beforeNetPaise);
+
+  // CREDIT and WAIVER reduce outstanding commission; DEBIT increases outstanding commission; CORRECTION reduces outstanding
+  const reducesOutstanding = adjType === 'CREDIT' || adjType === 'WAIVER' || adjType === 'CORRECTION';
+  const afterOutPaise = reducesOutstanding
+    ? Math.max(0, beforeOutPaise - amtPaise)
+    : beforeOutPaise + amtPaise;
+  const afterNetPaise = adjType === 'CREDIT'
+    ? beforeNetPaise + amtPaise
+    : adjType === 'DEBIT'
+      ? Math.max(0, beforeNetPaise - amtPaise)
+      : beforeNetPaise;
+
+  const afterOut = fromPaise(afterOutPaise);
+  const afterNet = fromPaise(afterNetPaise);
+
+  const adjustment = await models.FinancialAdjustment.create({
+    adjustmentId: genId('adj'),
+    idempotencyKey: idempotencyKey ? String(idempotencyKey) : genId('adj_idem'),
+    partnerId: pid,
+    type: adjType,
+    amount: amt,
+    currency: 'INR',
+    reason: cleanReason,
+    adminId: String(adminId),
+    beforeOutstanding: beforeOut,
+    afterOutstanding: afterOut,
+    beforeNetEarnings: beforeNet,
+    afterNetEarnings: afterNet,
+  });
+
+  const incOps = {};
+  if (adjType === 'WAIVER') incOps.totalCommissionWaived = amt;
+  if (adjType === 'CREDIT') incOps.totalManualCredits = amt;
+  if (adjType === 'DEBIT') incOps.totalManualDebits = amt;
+  incOps.totalAdjustments = reducesOutstanding ? -amt : amt;
+
+  const setOps = {
+    outstandingCommission: afterOut,
+    netEarnings: afterNet,
+    lastReconciledAt: new Date(),
+  };
+  if (afterOut <= 0 && account.restrictionStatus === 'COMMISSION_PAYMENT_HOLD') {
+    setOps.restrictionStatus = 'ACTIVE';
+    setOps.restrictionReason = null;
+    setOps.restrictedAt = null;
+  }
+
+  await models.PartnerFinancialAccount.updateOne({ partnerId: pid }, { $inc: incOps, $set: setOps });
+
+  const entryType =
+    adjType === 'WAIVER'
+      ? 'COMMISSION_WAIVER'
+      : adjType === 'CORRECTION'
+        ? 'COMMISSION_CORRECTION'
+        : adjType === 'CREDIT'
+          ? 'ADJUSTMENT_CREDIT'
+          : 'ADJUSTMENT_DEBIT';
+
+  await models.FinancialLedger.create({
+    ledgerId: genId('led'),
+    eventId: `adj_${adjustment.adjustmentId}`,
+    partnerId: pid,
+    adjustmentId: adjustment.adjustmentId,
+    entryType,
+    direction: reducesOutstanding ? 'CREDIT' : 'DEBIT',
+    amount: amt,
+    currency: 'INR',
+    balanceBefore: beforeOut,
+    balanceAfter: afterOut,
+    description: `Admin ${adjType}: ${cleanReason}`,
+    actorId: String(adminId),
+    actorRole: 'admin',
+    metadata: { beforeNetEarnings: beforeNet, afterNetEarnings: afterNet, type: adjType },
+  });
+
+  await models.FinancialAuditLog.create({
+    auditId: genId('faud'),
+    action: `ADMIN_${adjType}`,
+    actorId: String(adminId),
+    actorRole: 'admin',
+    partnerId: pid,
+    amount: amt,
+    beforeState: { outstandingCommission: beforeOut, netEarnings: beforeNet },
+    afterState: { outstandingCommission: afterOut, netEarnings: afterNet },
+    metadata: { adjustmentId: adjustment.adjustmentId, reason: cleanReason },
+  });
+
+  return adjustment;
+}
+
+async function updatePartnerRestriction({ partnerId, action, reason, adminId }) {
+  const models = getModels();
+  const pid = String(partnerId || '').trim();
+  const act = String(action || '').toUpperCase();
+  if (!['HOLD', 'OVERRIDE_RELEASE'].includes(act)) {
+    const err = new Error('Restriction action must be HOLD or OVERRIDE_RELEASE.');
+    err.status = 400;
+    throw err;
+  }
+  const cleanReason = String(reason || '').trim();
+  if (!cleanReason || cleanReason.length < 4) {
+    const err = new Error('A mandatory reason is required for partner restriction changes.');
+    err.status = 400;
+    throw err;
+  }
+
+  const account = await getOrCreatePartnerAccount(models, pid);
+  const beforeStatus = account.restrictionStatus || 'ACTIVE';
+  const nextStatus = act === 'HOLD' ? 'COMMISSION_PAYMENT_HOLD' : 'ACTIVE';
+
+  const setFields =
+    act === 'HOLD'
+      ? {
+          restrictionStatus: 'COMMISSION_PAYMENT_HOLD',
+          restrictionReason: cleanReason,
+          restrictedAt: new Date(),
+        }
+      : {
+          restrictionStatus: 'ACTIVE',
+          restrictionReason: null,
+          restrictedAt: null,
+          restrictionOverriddenBy: String(adminId),
+          restrictionOverriddenAt: new Date(),
+          restrictionOverrideReason: cleanReason,
+        };
+
+  const updated = await models.PartnerFinancialAccount.findOneAndUpdate(
+    { partnerId: pid },
+    { $set: setFields },
+    { new: true }
+  ).lean();
+
+  await models.FinancialAuditLog.create({
+    auditId: genId('faud'),
+    action: act === 'HOLD' ? 'PARTNER_COMMISSION_HOLD_APPLIED' : 'PARTNER_COMMISSION_HOLD_OVERRIDDEN',
+    actorId: String(adminId),
+    actorRole: 'admin',
+    partnerId: pid,
+    beforeState: { restrictionStatus: beforeStatus },
+    afterState: { restrictionStatus: nextStatus, reason: cleanReason },
+  });
+
+  return updated;
+}
+
+async function evaluateOverdueCommissionHolds() {
+  const models = getModels();
+  const settings = await models.AdminUpiSettings.findOne({ settingsId: 'default' }).lean();
+  const deadlineDays = settings?.paymentDeadlineDays ?? 7;
+  const graceDays = settings?.gracePeriodDays ?? 3;
+  const cutoffMs = (deadlineDays + graceDays) * 24 * 60 * 60 * 1000;
+  const cutoffDate = new Date(Date.now() - cutoffMs);
+
+  const accounts = await models.PartnerFinancialAccount.find({
+    outstandingCommission: { $gt: 0 },
+  }).lean();
+
+  let heldCount = 0;
+  for (const acc of accounts) {
+    const oldestEarning = await models.PartnerEarning.findOne({
+      partnerId: acc.partnerId,
+      status: 'EARNED',
+      earnedAt: { $lte: cutoffDate },
+    })
+      .sort({ earnedAt: 1 })
+      .lean();
+
+    if (!oldestEarning) continue;
+
+    // Respect recent admin override (if overridden within the grace window)
+    if (acc.restrictionOverriddenAt && new Date(acc.restrictionOverriddenAt) > cutoffDate) {
+      continue;
+    }
+
+    const reason = `Commission overdue beyond ${deadlineDays}d deadline + ${graceDays}d grace period (₹${roundInr(acc.outstandingCommission)} due).`;
+    await models.PartnerFinancialAccount.updateOne(
+      { partnerId: acc.partnerId },
+      {
+        $set: {
+          overdueCommission: roundInr(acc.outstandingCommission),
+          oldestUnpaidCommissionAt: oldestEarning.earnedAt,
+          restrictionStatus: 'COMMISSION_PAYMENT_HOLD',
+          restrictionReason: reason,
+          restrictedAt: acc.restrictedAt || new Date(),
+        },
+      }
+    );
+    heldCount++;
+  }
+
+  return { evaluatedAccounts: accounts.length, heldCount, cutoffDate };
+}
+
+async function getPartnerRestrictionState(partnerId) {
+  const models = getModels();
+  const acc = await models.PartnerFinancialAccount.findOne({ partnerId: String(partnerId) })
+    .select('restrictionStatus restrictionReason outstandingCommission overdueCommission')
+    .lean();
+  if (!acc) return { restrictionStatus: 'ACTIVE', restrictionReason: null, outstandingCommission: 0 };
+  return {
+    restrictionStatus: acc.restrictionStatus || 'ACTIVE',
+    restrictionReason: acc.restrictionReason || null,
+    outstandingCommission: roundInr(acc.outstandingCommission),
+    overdueCommission: roundInr(acc.overdueCommission),
+  };
+}
+
+async function submitCommissionDispute(partnerId, { reason, settlementId = null }) {
+  const models = getModels();
+  const pid = String(partnerId || '').trim();
+  const cleanReason = String(reason || '').trim();
+  if (!cleanReason || cleanReason.length < 4) {
+    const err = new Error('Please describe your payment dispute.');
+    err.status = 400;
+    throw err;
+  }
+
+  const audit = await models.FinancialAuditLog.create({
+    auditId: genId('faud'),
+    action: 'PARTNER_COMMISSION_DISPUTE_SUBMITTED',
+    actorId: pid,
+    actorRole: 'worker',
+    partnerId: pid,
+    settlementId: settlementId ? String(settlementId) : null,
+    afterState: { reason: cleanReason },
+  });
+
+  return audit;
+}
+
+async function getAdminCommissionPaymentsOverview({ search = '', status = 'ALL' } = {}) {
+  const models = getModels();
+  const settlementFilter = {};
+  if (status && status !== 'ALL') {
+    settlementFilter.status = String(status).toUpperCase();
+  }
+  if (search && String(search).trim()) {
+    const escaped = String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rx = new RegExp(escaped, 'i');
+    settlementFilter.$or = [
+      { partnerId: rx },
+      { settlementId: rx },
+      { utrReference: rx },
+      { notes: rx },
+    ];
+  }
+
+  const [accounts, settlements, historicalRazorpayPayments, upiSettings] = await Promise.all([
+    models.PartnerFinancialAccount.find({}).sort({ outstandingCommission: -1 }).lean(),
+    models.PartnerAdminSettlement.find(settlementFilter).sort({ submittedAt: -1 }).limit(100).lean(),
+    models.PartnerCommissionPayment.find({}).sort({ createdAt: -1 }).limit(50).lean(),
+    getAdminUpiSettings(),
+  ]);
+
+  return {
+    accounts,
+    settlements,
+    historicalRazorpayPayments,
+    upiSettings,
+  };
+}
+
+async function getPartnerCommissionPaymentsAndHistory(partnerId, { page = 1, limit = 20 } = {}) {
+  const models = getModels();
+  const pid = String(partnerId);
+  const pg = Math.max(1, Number(page) || 1);
+  const lim = Math.min(50, Math.max(1, Number(limit) || 20));
+  const skip = (pg - 1) * lim;
+
+  const [settlements, total, historicalRazorpayPayments] = await Promise.all([
+    models.PartnerAdminSettlement.find({ partnerId: pid })
+      .sort({ submittedAt: -1 })
+      .skip(skip)
+      .limit(lim)
+      .lean(),
+    models.PartnerAdminSettlement.countDocuments({ partnerId: pid }),
+    models.PartnerCommissionPayment.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(25).lean(),
+  ]);
+
+  return {
+    payments: settlements,
+    historicalRazorpayPayments,
+    total,
+    page: pg,
+    limit: lim,
+    totalPages: Math.max(1, Math.ceil(total / lim)),
+  };
+}
+
 module.exports = {
   roundInr,
+  toPaise,
+  fromPaise,
   getActiveCommissionConfig,
   setCommissionConfig,
   enqueueCodCollectionEvent,
@@ -942,4 +1719,16 @@ module.exports = {
   getAdminPartnerAccount,
   reviewSettlement,
   createAdminAdjustment,
+  getAdminUpiSettings,
+  getPublicUpiSettingsForPartner,
+  updateAdminUpiSettings,
+  recordAdminCommissionPayment,
+  requestSettlementInfo,
+  createCommissionWaiverOrAdjustment,
+  updatePartnerRestriction,
+  evaluateOverdueCommissionHolds,
+  getPartnerRestrictionState,
+  submitCommissionDispute,
+  getAdminCommissionPaymentsOverview,
+  getPartnerCommissionPaymentsAndHistory,
 };

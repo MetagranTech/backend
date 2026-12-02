@@ -87,7 +87,6 @@ const {
 const fcmService = require('./src/services/fcmService');
 const resendService = require('./src/services/resendService');
 const couponService = require('./src/services/couponService');
-const razorpayService = require('./src/services/razorpayService');
 const reportingService = require('./src/services/reportingService');
 const cloudinaryService = require('./src/services/cloudinaryService');
 const { handleServiceImageUpload } = require('./src/middleware/serviceImageUpload');
@@ -5820,305 +5819,26 @@ app.get('/api/customer/slots', (req, res) => app._router.handle({ ...req, url: '
 
 // 5. Payment Gateway Configuration, Order Creation, Verification, Status, Webhooks & Refunds
 app.get('/api/payments/config', (req, res) => {
-  const publicConfig = razorpayService.getPublicConfig();
-  return res.json(publicConfig);
+  return res.json({
+    paymentMode: 'CASH_ON_DELIVERY',
+    onlinePaymentsEnabled: false,
+    codEnabled: true,
+    currency: 'INR',
+  });
 });
 
-app.post('/api/payments/create-order', authRequired, requireRoles('customer'), async (req, res) => {
-  try {
-    const { bookingId, serviceName, serviceId, addOns, couponCode, quantity, cartItems } = req.body;
-    let authoritativeAmount = 0;
-    let targetBooking = null;
-
-    if (bookingId) {
-      targetBooking = await findBookingById(bookingId);
-      if (!targetBooking) {
-        return res.status(404).json({ error: 'Booking not found.', code: 'BOOKING_NOT_FOUND' });
-      }
-      if (String(targetBooking.customerId) !== String(req.auth.sub)) {
-        return res.status(403).json({ error: 'Unauthorized to pay for this booking.', code: 'PAYMENT_FORBIDDEN' });
-      }
-      if (['PAID', 'Settled', 'Paid Online', 'Paid', 'CAPTURED'].includes(targetBooking.paymentStatus)) {
-        return res.status(400).json({ error: 'This booking has already been paid for.', code: 'ALREADY_PAID' });
-      }
-      if (['CANCELLED', 'EXPIRED', 'DECLINED'].includes(targetBooking.status)) {
-        return res.status(400).json({ error: `Cannot pay for a ${targetBooking.status.toLowerCase()} booking.`, code: 'INVALID_BOOKING_STATUS' });
-      }
-      authoritativeAmount = targetBooking.priceNum || (await calculateAuthoritativePrice(targetBooking.service, targetBooking.addOns, targetBooking.couponCode, 1, targetBooking.cartItems)).totalAmount;
-    } else {
-      // Calculate server-side authoritative price
-      const effectiveService = serviceName || serviceId || (cartItems && cartItems[0] ? (cartItems[0].serviceName || cartItems[0].name) : 'AC Service & Repair');
-      const priceBreakdown = await calculateAuthoritativePrice(effectiveService, addOns, couponCode, quantity || 1, cartItems);
-      authoritativeAmount = priceBreakdown.totalAmount;
-    }
-
-    if (!authoritativeAmount || authoritativeAmount <= 0) {
-      return res.status(400).json({ error: 'Calculated payable amount must be greater than zero.', code: 'INVALID_AMOUNT' });
-    }
-
-    // Check if Razorpay credentials are configured
-    if (!razorpayService.isConfigured()) {
-      return res.status(503).json({
-        error: 'Razorpay payment gateway is not configured. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in the backend environment.',
-        code: 'RAZORPAY_NOT_CONFIGURED',
-      });
-    }
-
-    // Check if there is an existing pending Razorpay order for this booking within last 30 minutes
-    const existingPayment = targetBooking
-      ? await Payment.findOne({
-          bookingId: targetBooking.customId || targetBooking.id,
-          status: 'CREATED',
-          amount: authoritativeAmount,
-          createdAt: { $gte: new Date(Date.now() - 30 * 60 * 1000) },
-        }).sort({ createdAt: -1 })
-      : null;
-
-    let orderId;
-    let amountInPaise = Math.round(authoritativeAmount * 100);
-    let paymentRecord;
-
-    if (existingPayment && existingPayment.razorpayOrderId) {
-      orderId = existingPayment.razorpayOrderId;
-      paymentRecord = existingPayment;
-    } else {
-      const order = await razorpayService.createOrder({
-        amount: authoritativeAmount,
-        currency: 'INR',
-        receipt: `rcpt_${targetBooking ? (targetBooking.customId || targetBooking.id) : Date.now()}`,
-        notes: {
-          customerId: req.auth.sub,
-          customerName: req.auth.name || 'Customer',
-          bookingId: targetBooking ? (targetBooking.customId || targetBooking.id) : (bookingId || ''),
-          service: serviceName || (targetBooking ? targetBooking.service : 'Home Service'),
-        },
-      });
-      orderId = order.orderId;
-      amountInPaise = order.amountInPaise;
-
-      paymentRecord = await Payment.create({
-        customId: `PAY-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
-        bookingId: targetBooking ? (targetBooking.customId || targetBooking.id) : (bookingId || `BK-TEMP-${Date.now()}`),
-        customerId: req.auth.sub,
-        workerId: targetBooking?.providerId || null,
-        amount: authoritativeAmount,
-        amountSmallestUnit: amountInPaise,
-        currency: 'INR',
-        status: 'CREATED',
-        orderId,
-        razorpayOrderId: orderId,
-        provider: 'Razorpay Gateway',
-        method: 'UPI / Cards / NetBanking',
-      });
-    }
-
-    return res.json({
-      orderId,
-      paymentRecordId: paymentRecord.customId,
-      amount: authoritativeAmount,
-      amountInPaise,
-      currency: 'INR',
-      keyId: (config.razorpayKeyId || process.env.RAZORPAY_KEY_ID || '').trim(),
-      businessName: 'HomeStepIn Technologies Pvt Ltd',
-      description: `Payment for ${serviceName || (targetBooking ? targetBooking.service : 'Home Service')}`,
-    });
-  } catch (err) {
-    console.error('[PAYMENTS] Error creating Razorpay order:', err.message);
-    return res.status(err.status || 500).json({
-      error: err.message || 'Failed to create payment order.',
-      code: err.code || 'PAYMENT_ORDER_CREATION_FAILED',
-    });
-  }
+app.post('/api/payments/create-order', authRequired, requireRoles('customer'), (req, res) => {
+  return res.status(410).json({
+    error: 'Online payments via Razorpay have been permanently removed. Please use Cash on Delivery (COD).',
+    code: 'PAYMENT_GATEWAY_REMOVED',
+  });
 });
 
-app.post('/api/payments/verify', authRequired, requireRoles('customer', 'admin'), async (req, res) => {
-  try {
-    const orderId = req.body.razorpayOrderId || req.body.orderId || req.body.razorpay_order_id;
-    const paymentId = req.body.razorpayPaymentId || req.body.paymentId || req.body.razorpay_payment_id;
-    const signature = req.body.razorpaySignature || req.body.signature || req.body.razorpay_signature;
-    const bookingId = req.body.bookingId;
-
-    if (!orderId) {
-      return res.status(400).json({ verified: false, error: 'Order ID is required for verification.', code: 'ORDER_ID_REQUIRED' });
-    }
-    if (!paymentId) {
-      return res.status(400).json({ verified: false, error: 'Payment ID is required for verification.', code: 'PAYMENT_ID_REQUIRED' });
-    }
-
-    if (!razorpayService.isConfigured()) {
-      return res.status(503).json({
-        verified: false,
-        error: 'Razorpay payment gateway is not configured.',
-        code: 'RAZORPAY_NOT_CONFIGURED',
-      });
-    }
-
-    // Locate the payment record
-    const paymentRecord = await Payment.findOne({
-      $or: [{ razorpayOrderId: orderId }, { orderId }],
-    });
-
-    if (paymentRecord) {
-      // Ownership check: Authenticated customer must own the payment order (admins can verify on behalf)
-      if (req.auth.role !== 'admin' && String(paymentRecord.customerId) !== String(req.auth.sub)) {
-        return res.status(403).json({ verified: false, error: 'Unauthorized. You do not own this payment order.', code: 'PAYMENT_FORBIDDEN' });
-      }
-
-      // Idempotency: If already paid with same paymentId, return success immediately
-      if (['PAID', 'CAPTURED', 'Settled'].includes(paymentRecord.status) && paymentRecord.razorpayPaymentId === paymentId) {
-        return res.json({
-          verified: true,
-          paymentId: paymentRecord.razorpayPaymentId,
-          status: 'PAID',
-          message: 'Payment has already been verified and recorded.',
-        });
-      }
-    }
-
-    // Cryptographic signature check using constant-time comparison
-    const isValidSignature = razorpayService.verifyPaymentSignature({
-      orderId,
-      paymentId,
-      signature,
-    });
-
-    if (!isValidSignature) {
-      if (paymentRecord) {
-        paymentRecord.status = 'FAILED';
-        paymentRecord.failureReason = 'Cryptographic signature mismatch';
-        paymentRecord.errorCode = 'SIGNATURE_VERIFICATION_FAILED';
-        await paymentRecord.save();
-      }
-      return res.status(400).json({
-        verified: false,
-        error: 'Invalid payment signature. Verification failed.',
-        code: 'INVALID_SIGNATURE',
-      });
-    }
-
-    // Check payment amount and status from Razorpay API
-    let rzpPaymentDetails = null;
-    try {
-      rzpPaymentDetails = await razorpayService.fetchPayment(paymentId);
-      if (rzpPaymentDetails) {
-        // Validate that order ID matches
-        if (rzpPaymentDetails.order_id && rzpPaymentDetails.order_id !== orderId) {
-          return res.status(400).json({
-            verified: false,
-            error: 'Payment order ID mismatch with Razorpay record.',
-            code: 'ORDER_MISMATCH',
-          });
-        }
-        // Validate currency matches expected INR
-        if (rzpPaymentDetails.currency && rzpPaymentDetails.currency.toUpperCase() !== 'INR') {
-          return res.status(400).json({
-            verified: false,
-            error: `Payment currency (${rzpPaymentDetails.currency}) mismatch. Expected INR.`,
-            code: 'CURRENCY_MISMATCH',
-          });
-        }
-        // Validate amount matches expected order amount
-        if (paymentRecord && paymentRecord.amount) {
-          const paidRupees = (rzpPaymentDetails.amount || 0) / 100;
-          if (paidRupees !== paymentRecord.amount) {
-            return res.status(400).json({
-              verified: false,
-              error: `Paid amount (₹${paidRupees}) does not match expected amount (₹${paymentRecord.amount}).`,
-              code: 'AMOUNT_MISMATCH',
-            });
-          }
-        }
-      }
-    } catch (rzpErr) {
-      // In testing environments with mock/local keys, allow verified signature to succeed
-      console.warn('[PAYMENTS] Note: Unable to fetch live payment from Razorpay API:', rzpErr.message);
-    }
-
-    // Atomically transition payment record to PAID
-    if (paymentRecord) {
-      paymentRecord.status = 'PAID';
-      paymentRecord.paymentId = paymentId;
-      paymentRecord.razorpayPaymentId = paymentId;
-      paymentRecord.razorpaySignature = signature || paymentRecord.razorpaySignature;
-      paymentRecord.method = rzpPaymentDetails?.method || paymentRecord.method || 'Razorpay Online';
-      paymentRecord.paidAt = new Date();
-      await paymentRecord.save();
-    }
-
-    // Update associated booking
-    const effectiveBookingId = bookingId || paymentRecord?.bookingId;
-    let targetBooking = null;
-    if (effectiveBookingId) {
-      targetBooking = await findBookingById(effectiveBookingId);
-      if (targetBooking) {
-        if (req.auth.role !== 'admin' && String(targetBooking.customerId) !== String(req.auth.sub)) {
-          return res.status(403).json({ verified: false, error: 'Unauthorized to update this booking.', code: 'BOOKING_FORBIDDEN' });
-        }
-        const prevStatus = targetBooking.paymentStatus;
-        targetBooking.paymentStatus = 'PAID';
-        targetBooking.paymentMethod = 'Pay Online';
-        if (Array.isArray(targetBooking.history)) {
-          targetBooking.history.push({
-            from: prevStatus || 'PENDING',
-            to: 'PAID',
-            by: req.auth.sub,
-            role: req.auth.role,
-            action: 'PAYMENT_VERIFIED',
-            note: `Razorpay payment ${paymentId} verified for order ${orderId}`,
-            at: new Date(),
-          });
-        }
-        await targetBooking.save();
-
-        await logFinancialAudit('PAYMENT_VERIFIED', paymentRecord?.customId || targetBooking.customId, req.auth.sub, req.auth.role, paymentRecord?.amount || targetBooking.priceNum || 0, {
-          orderId,
-          paymentId,
-          bookingId: targetBooking.customId || targetBooking.id,
-        });
-
-        if (targetBooking.providerId) {
-          await createAndDispatchNotification({
-            recipientId: targetBooking.providerId,
-            eventId: `evt_pay_${paymentId}`,
-            type: 'PAYMENT_COMPLETED',
-            priority: 'IMPORTANT',
-            title: 'Customer Paid Online',
-            body: `Booking #${targetBooking.customId || targetBooking.id} paid online (₹${paymentRecord?.amount || targetBooking.priceNum}). Do not collect cash.`,
-            bookingId: targetBooking.customId || targetBooking.id,
-          });
-        }
-
-        const customerRecipientId = targetBooking.customerId || (targetBooking.customer ? String(targetBooking.customer) : '');
-        if (customerRecipientId) {
-          await createAndDispatchNotification({
-            recipientId: customerRecipientId,
-            eventId: `evt_pay_cust_${paymentId}`,
-            type: 'PAYMENT_SUCCESS',
-            priority: 'IMPORTANT',
-            title: 'Payment Successful',
-            body: `Your payment of ₹${paymentRecord?.amount || targetBooking.priceNum} for Booking #${targetBooking.customId || targetBooking.id} was successful.`,
-            bookingId: targetBooking.customId || targetBooking.id,
-          }).catch(e => console.warn('[Payment Success Push] Warning:', e.message));
-        }
-      }
-    }
-
-    return res.json({
-      verified: true,
-      paymentId,
-      orderId,
-      bookingId: targetBooking?.customId || targetBooking?.id || effectiveBookingId,
-      status: 'PAID',
-      message: 'Payment verified and captured successfully.',
-    });
-  } catch (err) {
-    console.error('[PAYMENTS] Error verifying payment:', err.message);
-    return res.status(err.status || 500).json({
-      verified: false,
-      error: err.message || 'Payment verification failed.',
-      code: err.code || 'VERIFICATION_ERROR',
-    });
-  }
+app.post('/api/payments/verify', authRequired, requireRoles('customer', 'admin'), (req, res) => {
+  return res.status(410).json({
+    error: 'Online payment verification via Razorpay has been permanently removed.',
+    code: 'PAYMENT_GATEWAY_REMOVED',
+  });
 });
 
 app.get('/api/payments/:paymentId/status', authRequired, async (req, res) => {
@@ -6178,170 +5898,14 @@ app.get('/api/payments/:paymentId/status', authRequired, async (req, res) => {
   }
 });
 
-// Razorpay Secure Webhook Endpoint
-app.post('/api/payments/webhook', async (req, res) => {
-  try {
-    const signature = req.headers['x-razorpay-signature'];
-    if (!signature) {
-      return res.status(400).json({ error: 'Missing x-razorpay-signature header' });
-    }
-
-    const isValid = razorpayService.verifyWebhookSignature({
-      rawBody: req.rawBody,
-      signature,
-    });
-
-    if (!isValid) {
-      console.warn('[WEBHOOK] Rejected webhook request: Invalid signature');
-      return res.status(400).json({ error: 'Invalid webhook signature.' });
-    }
-
-    const event = req.body.event;
-    const eventId = req.headers['x-razorpay-event-id'] || req.body.event_id || `evt_${event}_${req.body.payload?.payment?.entity?.id || Date.now()}`;
-
-    // Idempotency: Atomically reserve event processing key upfront to prevent concurrent delivery race conditions
-    try {
-      await IdempotencyKey.create({
-        customerId: 'system_webhook',
-        idempotencyKey: eventId,
-        requestHash: crypto.createHash('sha256').update(String(req.rawBody || eventId)).digest('hex'),
-        status: 'IN_FLIGHT',
-        response: { status: 'in_flight' },
-        statusCode: 200,
-      });
-    } catch (dupErr) {
-      if (dupErr.code === 11000 || (dupErr.message && dupErr.message.includes('E11000'))) {
-        return res.json({ status: 'ok', message: 'Event already processed' });
-      }
-      throw dupErr;
-    }
-
-    // Process event
-    if (event === 'payment.captured' || event === 'order.paid') {
-      const paymentEntity = req.body.payload?.payment?.entity;
-      if (paymentEntity) {
-        const orderId = paymentEntity.order_id;
-        const paymentId = paymentEntity.id;
-        const paymentRecord = await Payment.findOne({
-          $or: [{ razorpayOrderId: orderId }, { orderId }],
-        });
-
-        if (paymentRecord) {
-          paymentRecord.status = 'PAID';
-          paymentRecord.paymentId = paymentId;
-          paymentRecord.razorpayPaymentId = paymentId;
-          paymentRecord.method = paymentEntity.method || paymentRecord.method;
-          paymentRecord.paidAt = new Date(paymentEntity.created_at ? paymentEntity.created_at * 1000 : Date.now());
-          if (!paymentRecord.webhookEventsProcessed.includes(eventId)) {
-            paymentRecord.webhookEventsProcessed.push(eventId);
-          }
-          await paymentRecord.save();
-
-          const booking = await findBookingById(paymentRecord.bookingId);
-          if (booking && booking.paymentStatus !== 'PAID') {
-            booking.paymentStatus = 'PAID';
-            booking.paymentMethod = 'Pay Online';
-            if (Array.isArray(booking.history)) {
-              booking.history.push({
-                from: 'PENDING',
-                to: 'PAID',
-                by: 'webhook',
-                role: 'system',
-                action: 'PAYMENT_WEBHOOK_CAPTURED',
-                note: `Payment ${paymentId} captured via Razorpay Webhook`,
-                at: new Date(),
-              });
-            }
-            await booking.save();
-          }
-        }
-      }
-    } else if (event === 'payment.authorized') {
-      const paymentEntity = req.body.payload?.payment?.entity;
-      if (paymentEntity) {
-        const orderId = paymentEntity.order_id;
-        const paymentRecord = await Payment.findOne({
-          $or: [{ razorpayOrderId: orderId }, { orderId }],
-        });
-        if (paymentRecord && paymentRecord.status !== 'PAID') {
-          paymentRecord.status = 'AUTHORIZED';
-          paymentRecord.paymentId = paymentEntity.id;
-          paymentRecord.razorpayPaymentId = paymentEntity.id;
-          await paymentRecord.save();
-        }
-      }
-    } else if (event === 'payment.failed') {
-      const paymentEntity = req.body.payload?.payment?.entity;
-      if (paymentEntity) {
-        const orderId = paymentEntity.order_id;
-        const paymentRecord = await Payment.findOne({
-          $or: [{ razorpayOrderId: orderId }, { orderId }],
-        });
-        if (paymentRecord && paymentRecord.status !== 'PAID') {
-          paymentRecord.status = 'FAILED';
-          paymentRecord.errorCode = paymentEntity.error_code || 'PAYMENT_FAILED';
-          paymentRecord.failureReason = paymentEntity.error_description || 'Payment failed';
-          await paymentRecord.save();
-
-          const booking = await findBookingById(paymentRecord.bookingId);
-          if (booking && booking.paymentStatus === 'PENDING') {
-            booking.paymentStatus = 'FAILED';
-            await booking.save();
-          }
-
-          if (booking && (booking.customerId || booking.customer)) {
-            await createAndDispatchNotification({
-              recipientId: booking.customerId || booking.customer,
-              eventId: `evt_pay_fail_${paymentEntity.id || orderId}`,
-              type: 'PAYMENT_FAILED',
-              priority: 'IMPORTANT',
-              title: 'Payment Failed',
-              body: `Payment for Booking #${booking.customId || booking.id} failed. Please retry your payment.`,
-              bookingId: booking.customId || booking.id,
-            }).catch(e => console.warn('[Payment Failed Push] Warning:', e.message));
-          }
-        }
-      }
-    } else if (event === 'refund.processed' || event === 'refund.created') {
-      const refundEntity = req.body.payload?.refund?.entity;
-      if (refundEntity) {
-        const paymentId = refundEntity.payment_id;
-        const paymentRecord = await Payment.findOne({
-          $or: [{ razorpayPaymentId: paymentId }, { paymentId }],
-        });
-        if (paymentRecord) {
-          paymentRecord.status = 'REFUNDED';
-          paymentRecord.refundId = refundEntity.id;
-          paymentRecord.refundAmount = (refundEntity.amount || 0) / 100;
-          paymentRecord.refundStatus = refundEntity.status === 'processed' ? 'REFUNDED' : 'PROCESSING';
-          paymentRecord.refundedAt = new Date();
-          await paymentRecord.save();
-
-          const booking = await findBookingById(paymentRecord.bookingId);
-          if (booking) {
-            booking.paymentStatus = 'REFUNDED';
-            booking.refundStatus = refundEntity.status === 'processed' ? 'REFUNDED' : 'PROCESSING';
-            booking.refundAmount = paymentRecord.refundAmount;
-            await booking.save();
-          }
-        }
-      }
-    }
-
-    // Finalize idempotency key status
-    await IdempotencyKey.updateOne(
-      { customerId: 'system_webhook', idempotencyKey: eventId },
-      { $set: { status: 'COMPLETED', response: { status: 'ok' }, statusCode: 200 } }
-    );
-
-    return res.json({ status: 'ok' });
-  } catch (err) {
-    console.error('[WEBHOOK] Error processing Razorpay webhook:', err.message);
-    return res.status(500).json({ error: 'Internal webhook error' });
-  }
+// Legacy Razorpay Webhook Endpoint (permanently disabled)
+app.post('/api/payments/webhook', (req, res) => {
+  return res.status(410).json({
+    error: 'Razorpay webhook endpoint has been permanently removed.',
+    code: 'PAYMENT_GATEWAY_REMOVED',
+  });
 });
 
-// Customer/Admin Refund Processing Endpoint
 app.post('/api/payments/refund', authRequired, async (req, res) => {
   try {
     const { paymentId, bookingId, amount, reason } = req.body;
@@ -6424,53 +5988,15 @@ app.post('/api/payments/refund', authRequired, async (req, res) => {
       });
     }
 
-    let rzpRefundResult = null;
-    if (razorpayService.isConfigured() && (lockedPayment.razorpayPaymentId || (lockedPayment.paymentId && lockedPayment.paymentId.startsWith('pay_')))) {
-      try {
-        rzpRefundResult = await razorpayService.refundPayment({
-          paymentId: lockedPayment.razorpayPaymentId || lockedPayment.paymentId,
-          amount: refundAmount,
-          notes: {
-            reason: reason || 'Customer dispute resolution',
-            requestedBy: req.auth.sub,
-            bookingId: lockedPayment.bookingId,
-          },
-        });
-      } catch (rzpErr) {
-        console.error('[REFUND] Razorpay refund error:', rzpErr.message);
-        // Rollback lock to previous status and record manual review requirement
-        lockedPayment.status = (lockedPayment.refundAmount || 0) > 0 ? 'PARTIALLY_REFUNDED' : 'PAID';
-        lockedPayment.refundStatus = 'MANUAL_REVIEW_REQUIRED';
-        lockedPayment.failureReason = `Provider refund error: ${rzpErr.message}`;
-        await lockedPayment.save();
-
-        await logFinancialAudit('REFUND_FAILED_MANUAL_REVIEW', lockedPayment.customId, req.auth.sub, req.auth.role, refundAmount, {
-          reason,
-          error: rzpErr.message,
-          manualReview: true,
-        });
-
-        return res.status(502).json({
-          error: `Automated provider refund failed (${rzpErr.message}). Operation logged for manual review.`,
-          code: 'REFUND_MANUAL_REVIEW_REQUIRED',
-        });
-      }
-    }
-
     const totalRefunded = (lockedPayment.refundAmount || 0) + refundAmount;
     const isFullyRefunded = totalRefunded >= lockedPayment.amount;
     const finalPaymentStatus = isFullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
-    const finalRefundStatus = rzpRefundResult
-      ? (rzpRefundResult.status === 'processed' ? (isFullyRefunded ? 'REFUNDED' : 'PARTIAL') : 'PROCESSING')
-      : (isFullyRefunded ? 'REFUNDED' : 'PARTIAL');
+    const finalRefundStatus = isFullyRefunded ? 'REFUNDED' : 'PARTIAL';
 
     lockedPayment.status = finalPaymentStatus;
     lockedPayment.refundAmount = totalRefunded;
     lockedPayment.refundReason = reason || 'Customer dispute / policy refund';
     lockedPayment.refundedAt = new Date();
-    if (rzpRefundResult) {
-      lockedPayment.refundId = rzpRefundResult.refundId;
-    }
     lockedPayment.refundStatus = finalRefundStatus;
     await lockedPayment.save();
 
@@ -10105,6 +9631,22 @@ app.get('/api/worker/jobs/:id', authRequired, requireRoles('worker'), async (req
 // 5. Worker Accept Job (Atomic Concurrency Protection via transitionBooking)
 app.post('/api/worker/jobs/:id/accept', authRequired, requireRoles('worker'), async (req, res) => {
   try {
+    try {
+      await connectFinanceDb();
+      const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+      const restriction = await financeService.getPartnerRestrictionState(partnerId);
+      if (restriction.restrictionStatus === 'COMMISSION_PAYMENT_HOLD') {
+        return res.status(403).json({
+          error: restriction.restrictionReason || 'Your account is temporarily restricted from accepting new jobs due to overdue commission.',
+          code: 'COMMISSION_PAYMENT_HOLD',
+          outstandingCommission: restriction.outstandingCommission,
+          overdueCommission: restriction.overdueCommission,
+        });
+      }
+    } catch (finErr) {
+      // Do not crash job acceptance if finance restriction lookup is unavailable unless explicitly held
+      console.warn('[Worker Accept] Finance restriction check skipped:', finErr.message);
+    }
     const booking = await transitionBooking(req.params.id, 'ACCEPT_JOB', req.auth);
     return res.json({ success: true, job: formatWorkerJob(booking, req.auth.sub) });
   } catch (err) {
@@ -11949,13 +11491,49 @@ app.get('/api/admin/finance/settlements', authRequired, requireRoles('admin'), f
       : overview.pendingSettlements;
   return { settlements };
 }));
-app.post('/api/admin/finance/settlements/:settlementId/review', authRequired, requireRoles('admin'), financeRoute(async req => ({
-  settlement: await financeService.reviewSettlement(req.params.settlementId, {
+async function notifyPartnerFinanceUpdate(partnerId, title, body, extra = {}) {
+  try {
+    const user = await findUserByIdOrIdentifier(String(partnerId)).catch(() => null);
+    const targets = [String(partnerId), user?._id?.toString(), user?.customId].filter(Boolean);
+    broadcastToUsers(targets, {
+      type: 'FINANCE_BALANCE_UPDATED',
+      partnerId: String(partnerId),
+      ...extra,
+      at: new Date().toISOString(),
+    });
+    const recipientId = user?._id?.toString() || String(partnerId);
+    await createAndDispatchNotification({
+      recipientId,
+      eventId: `evt_fin_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      type: 'COMMISSION_PAYMENT_UPDATE',
+      priority: 'IMPORTANT',
+      title,
+      body,
+    }).catch(() => {});
+  } catch (err) {
+    console.warn('[Finance Notify] Warning:', err.message);
+  }
+}
+
+app.post('/api/admin/finance/settlements/:settlementId/review', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const settlement = await financeService.reviewSettlement(req.params.settlementId, {
     action: req.body?.action,
     adminId: req.auth.sub,
     reason: req.body?.reason,
-  }),
-})));
+  });
+  if (settlement?.partnerId) {
+    const approved = String(req.body?.action || '').toUpperCase() === 'APPROVE';
+    await notifyPartnerFinanceUpdate(
+      settlement.partnerId,
+      approved ? 'Commission Payment Verified' : 'Commission Claim Rejected',
+      approved
+        ? `Admin verified your payment of ₹${settlement.verifiedAmount || settlement.amount} (UTR: ${settlement.utrReference}).`
+        : `Your payment claim (${settlement.utrReference}) was rejected: ${settlement.rejectionReason || 'Check details'}`,
+      { settlementId: settlement.settlementId, status: settlement.status }
+    );
+  }
+  return { settlement };
+}));
 app.get('/api/admin/finance/commission', authRequired, requireRoles('admin'), financeRoute(async () => ({
   commission: await financeService.getActiveCommissionConfig(new Date(), { bootstrap: false }),
 })));
@@ -12059,6 +11637,158 @@ app.post('/api/partner/finance/settlements', authRequired, requireRoles('worker'
     idempotencyKey: req.body?.idempotencyKey,
   });
   return { success: true, settlement };
+}));
+
+app.post('/api/partner/finance/commission/payment-order', authRequired, requireRoles('worker', 'partner'), (req, res) => {
+  return res.status(410).json({
+    error: 'Online Razorpay commission payments have been permanently removed. Please pay via Manual Admin UPI.',
+    code: 'RAZORPAY_REMOVED',
+  });
+});
+
+app.post('/api/partner/finance/commission/verify-payment', authRequired, requireRoles('worker', 'partner'), (req, res) => {
+  return res.status(410).json({
+    error: 'Online Razorpay commission verification has been permanently removed. Submit your UPI UTR for Admin verification.',
+    code: 'RAZORPAY_REMOVED',
+  });
+});
+
+app.get('/api/partner/finance/commission/payments/:id/status', authRequired, requireRoles('worker', 'partner'), (req, res) => {
+  return res.status(410).json({
+    error: 'Online Razorpay commission status checks have been permanently removed.',
+    code: 'RAZORPAY_REMOVED',
+  });
+});
+
+app.post('/api/partner/finance/commission/payments/:id/cancel', authRequired, requireRoles('worker', 'partner'), (req, res) => {
+  return res.status(410).json({
+    error: 'Online Razorpay commission cancellation has been permanently removed.',
+    code: 'RAZORPAY_REMOVED',
+  });
+});
+
+app.get('/api/partner/finance/upi-settings', authRequired, requireRoles('worker', 'partner'), financeRoute(async () => {
+  return { upiSettings: await financeService.getPublicUpiSettingsForPartner() };
+}));
+
+app.get('/api/partner/finance/commission/payments', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
+  const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+  return financeService.getPartnerCommissionPaymentsAndHistory(partnerId, {
+    page: req.query?.page,
+    limit: req.query?.limit,
+  });
+}));
+
+app.post('/api/partner/finance/commission/dispute', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
+  const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+  const dispute = await financeService.submitCommissionDispute(partnerId, {
+    reason: req.body?.reason,
+    settlementId: req.body?.settlementId,
+  });
+  return { success: true, dispute };
+}));
+
+app.get('/api/admin/finance/upi-settings', authRequired, requireRoles('admin'), financeRoute(async () => {
+  return { upiSettings: await financeService.getAdminUpiSettings() };
+}));
+
+app.put('/api/admin/finance/upi-settings', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const upiSettings = await financeService.updateAdminUpiSettings({
+    upiId: req.body?.upiId,
+    payeeName: req.body?.payeeName,
+    paymentPhone: req.body?.paymentPhone,
+    qrImageUrl: req.body?.qrImageUrl,
+    instructions: req.body?.instructions,
+    paymentDeadlineDays: req.body?.paymentDeadlineDays,
+    gracePeriodDays: req.body?.gracePeriodDays,
+    adminId: req.auth.sub,
+  });
+  return { success: true, upiSettings };
+}));
+
+app.get('/api/admin/finance/commission-payments', authRequired, requireRoles('admin'), financeRoute(async req => {
+  return financeService.getAdminCommissionPaymentsOverview({
+    search: req.query?.search,
+    status: req.query?.status,
+  });
+}));
+
+app.post('/api/admin/finance/commission-payments/record', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const result = await financeService.recordAdminCommissionPayment({
+    partnerId: req.body?.partnerId,
+    partnerName: req.body?.partnerName,
+    amount: req.body?.amount,
+    paymentMethod: req.body?.paymentMethod || 'UPI',
+    utrReference: req.body?.utrReference,
+    notes: req.body?.notes,
+    settlementId: req.body?.settlementId || null,
+    adminId: req.auth.sub,
+    idempotencyKey: req.body?.idempotencyKey || null,
+  });
+  if (!result.idempotentReplay && result.settlement?.partnerId) {
+    await notifyPartnerFinanceUpdate(
+      result.settlement.partnerId,
+      'Commission Payment Recorded',
+      `Admin confirmed receipt of ₹${result.settlement.verifiedAmount || result.settlement.amount} (UTR: ${result.settlement.utrReference}). New outstanding: ₹${result.account?.outstandingCommission ?? 0}.`,
+      { settlementId: result.settlement.settlementId, outstandingCommission: result.account?.outstandingCommission }
+    );
+  }
+  return { success: true, ...result };
+}));
+
+app.post('/api/admin/finance/settlements/:settlementId/request-info', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const settlement = await financeService.requestSettlementInfo({
+    settlementId: req.params.settlementId,
+    message: req.body?.message,
+    adminId: req.auth.sub,
+  });
+  await notifyPartnerFinanceUpdate(
+    settlement.partnerId,
+    'Additional Payment Info Requested',
+    `Admin requested more info for UTR ${settlement.utrReference}: ${settlement.infoRequestMessage}`,
+    { settlementId: settlement.settlementId, status: 'INFO_REQUESTED' }
+  );
+  return { success: true, settlement };
+}));
+
+app.post('/api/admin/finance/commission-waiver', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const adjustment = await financeService.createCommissionWaiverOrAdjustment({
+    partnerId: req.body?.partnerId,
+    type: req.body?.type || 'WAIVER',
+    amount: req.body?.amount,
+    reason: req.body?.reason,
+    adminId: req.auth.sub,
+    idempotencyKey: req.body?.idempotencyKey,
+  });
+  await notifyPartnerFinanceUpdate(
+    adjustment.partnerId,
+    `Commission ${adjustment.type} Applied`,
+    `Admin applied a ${adjustment.type} of ₹${adjustment.amount}: ${adjustment.reason}.`,
+    { adjustmentId: adjustment.adjustmentId }
+  );
+  return { success: true, adjustment };
+}));
+
+app.post('/api/admin/finance/partners/:partnerId/restriction', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const account = await financeService.updatePartnerRestriction({
+    partnerId: req.params.partnerId,
+    action: req.body?.action,
+    reason: req.body?.reason,
+    adminId: req.auth.sub,
+  });
+  await notifyPartnerFinanceUpdate(
+    req.params.partnerId,
+    account.restrictionStatus === 'COMMISSION_PAYMENT_HOLD' ? 'Job Acceptance Temporarily Restricted' : 'Job Acceptance Restored',
+    account.restrictionStatus === 'COMMISSION_PAYMENT_HOLD'
+      ? (account.restrictionReason || 'Your account is on temporary commission payment hold.')
+      : 'Admin restored your job acceptance access.',
+    { restrictionStatus: account.restrictionStatus }
+  );
+  return { success: true, account };
+}));
+
+app.post('/api/admin/finance/check-overdue-holds', authRequired, requireRoles('admin'), financeRoute(async () => {
+  return financeService.evaluateOverdueCommissionHolds();
 }));
 
 // Requeue only records with evidence of rejection by the retired OneSignal provider.
@@ -14721,7 +14451,7 @@ app.get('/api/admin/financials', authRequired, requireRoles('admin'), async (req
     currency: 'INR',
     status: isCod(b) ? 'COD_COLLECTED' : 'PAID',
     method: b.paymentMethod || 'Online / UPI',
-    provider: isCod(b) ? 'Cash on Delivery' : 'Razorpay Gateway',
+    provider: isCod(b) ? 'Cash on Delivery' : 'Historical Online Payment',
     collectedBy: b.codCollectedBy || b.providerId || null,
     collectedAt: b.codCollectedAt || b.finishedAt || b.updatedAt,
     createdAt: b.createdAt,
@@ -14825,56 +14555,15 @@ app.post('/api/admin/financials/refund', authRequired, requireRoles('admin'), as
     });
   }
 
-  let rzpRefundResult = null;
-  // If this payment was captured via Razorpay, call the official Razorpay Refund API
-  if (lockedPayment && (lockedPayment.razorpayPaymentId || (lockedPayment.paymentId && lockedPayment.paymentId.startsWith('pay_')))) {
-    if (razorpayService.isConfigured()) {
-      try {
-        rzpRefundResult = await razorpayService.refundPayment({
-          paymentId: lockedPayment.razorpayPaymentId || lockedPayment.paymentId,
-          amount: refundAmt,
-          notes: {
-            reason: reason || 'Admin processed refund',
-            adminId: req.auth.sub,
-            bookingId: lockedPayment.bookingId,
-          },
-        });
-      } catch (rzpErr) {
-        console.error('[REFUND] Admin Razorpay refund API error:', rzpErr.message);
-        // Rollback lock and record manual review requirement
-        lockedPayment.status = (lockedPayment.refundAmount || 0) > 0 ? 'PARTIALLY_REFUNDED' : 'PAID';
-        lockedPayment.refundStatus = 'MANUAL_REVIEW_REQUIRED';
-        lockedPayment.failureReason = `Provider refund error: ${rzpErr.message}`;
-        await lockedPayment.save();
-
-        await logFinancialAudit('ADMIN_REFUND_FAILED_MANUAL_REVIEW', lockedPayment.customId, req.auth.sub, 'admin', refundAmt, {
-          reason,
-          error: rzpErr.message,
-          manualReview: true,
-        });
-
-        return res.status(502).json({
-          error: `Razorpay refund API failed: ${rzpErr.message}. Logged for manual operational review.`,
-          code: 'RAZORPAY_REFUND_FAILED',
-        });
-      }
-    }
-  }
-
   const totalRefunded = (lockedPayment.refundAmount || 0) + refundAmt;
   const isFullyRefunded = totalRefunded >= lockedPayment.amount;
   const finalPaymentStatus = isFullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
-  const finalRefundStatus = rzpRefundResult
-    ? (rzpRefundResult.status === 'processed' ? (isFullyRefunded ? 'REFUNDED' : 'PARTIAL') : 'PROCESSING')
-    : (isFullyRefunded ? 'REFUNDED' : 'PARTIAL');
+  const finalRefundStatus = isFullyRefunded ? 'REFUNDED' : 'PARTIAL';
 
   lockedPayment.status = finalPaymentStatus;
   lockedPayment.refundAmount = totalRefunded;
   lockedPayment.refundReason = reason || 'Customer service dispute resolution';
   lockedPayment.refundedAt = new Date();
-  if (rzpRefundResult) {
-    lockedPayment.refundId = rzpRefundResult.refundId;
-  }
   lockedPayment.refundStatus = finalRefundStatus;
   await lockedPayment.save();
 
@@ -14916,7 +14605,6 @@ app.post('/api/admin/financials/refund', authRequired, requireRoles('admin'), as
     refundAmount: refundAmt,
     totalRefunded,
     remainingRefundable: Math.max(0, lockedPayment.amount - totalRefunded),
-    razorpayRefund: rzpRefundResult,
   });
 });
 
