@@ -115,6 +115,8 @@ function getFinanceModels(conn) {
       paymentMethod: { type: String, enum: ['UPI', 'GPAY', 'BANK_TRANSFER'], required: true },
       utrReference: { type: String, required: true },
       utrReferenceNormalized: { type: String, index: true, default: null },
+      destinationUpiId: { type: String, default: null },
+      destinationPayeeName: { type: String, default: null },
       paymentProofUrl: { type: String, default: null },
       notes: { type: String, default: '' },
       claimType: { type: String, enum: ['PARTNER_CLAIM', 'ADMIN_RECORDED'], default: 'PARTNER_CLAIM' },
@@ -261,6 +263,8 @@ function getFinanceModels(conn) {
       instructions: { type: String, default: 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.' },
       paymentDeadlineDays: { type: Number, default: 7, min: 1, max: 90 },
       gracePeriodDays: { type: Number, default: 3, min: 0, max: 60 },
+      isEnabled: { type: Boolean, default: true },
+      changeReason: { type: String, default: '' },
       updatedBy: { type: String, default: 'system' },
     },
     { timestamps: true }

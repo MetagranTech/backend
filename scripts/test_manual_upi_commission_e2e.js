@@ -175,6 +175,34 @@ async function run() {
   const partnerUpi = await request('GET', '/api/partner/finance/upi-settings', partnerAToken);
   check('3c. Partner retrieves public Admin UPI details', partnerUpi.status === 200 && partnerUpi.data?.upiSettings?.upiId === 'homestepin@okaxis');
 
+  // Invalid UPI ID rejected
+  const badUpi = await request('PUT', '/api/admin/finance/upi-settings', adminToken, { upiId: 'invalid_upi_id', payeeName: 'Test' });
+  check('3d. Invalid UPI ID format rejected (400)', badUpi.status === 400);
+
+  // Admin changes UPI ID, payee name & QR code dynamically -> Partner sees new details + Change History recorded
+  const updateUpi = await request('PUT', '/api/admin/finance/upi-settings', adminToken, {
+    upiId: 'homestepin.new@okicici',
+    payeeName: 'HomeStepIn Official',
+    paymentPhone: '+919999888877',
+    qrImageUrl: 'https://example.com/qr-new.png',
+    instructions: 'Use new ICICI UPI ID.',
+    isEnabled: true,
+    changeReason: 'Rotated primary business bank UPI',
+  });
+  const partnerUpi2 = await request('GET', '/api/partner/finance/upi-settings', partnerAToken);
+  const upiHistRes = await request('GET', '/api/admin/finance/upi-settings', adminToken);
+  const latestHist = upiHistRes.data?.history?.[0];
+  check(
+    '3e. Admin UPI change updates Partner view immediately & logs change history',
+    updateUpi.status === 200 &&
+      partnerUpi2.data?.upiSettings?.upiId === 'homestepin.new@okicici' &&
+      partnerUpi2.data?.upiSettings?.qrImageUrl === 'https://example.com/qr-new.png' &&
+      latestHist?.previousUpiId === 'homestepin@okaxis' &&
+      latestHist?.newUpiId === 'homestepin.new@okicici' &&
+      latestHist?.changeReason === 'Rotated primary business bank UPI',
+    JSON.stringify(latestHist)
+  );
+
   // 4. Commission Rate 15% -> 20% with historical preservation & Decimal/paise accuracy (₹343.80 example: 15% of ₹2292 = ₹343.80)
   await financeService.setCommissionConfig({ ratePercent: 15, adminId: admin.customId, reason: 'Base 15%' });
   await financeService.enqueueCodCollectionEvent({
@@ -272,6 +300,28 @@ async function run() {
   // 10. Partner ownership check on history
   const partnerBHist = await request('GET', `/api/partner/finance/commission/payments`, partnerBToken);
   check('10. Partner B sees only own records (0)', partnerBHist.status === 200 && partnerBHist.data?.total === 0);
+
+  // 11. Disable UPI destination -> blocks new UPI claims, preserves historical records
+  const disableUpi = await request('PUT', '/api/admin/finance/upi-settings', adminToken, {
+    upiId: 'homestepin.new@okicici',
+    payeeName: 'HomeStepIn Official',
+    isEnabled: false,
+    changeReason: 'Maintenance pause',
+  });
+  const partnerDisabledUpi = await request('GET', '/api/partner/finance/upi-settings', partnerAToken);
+  const blockedClaim = await request('POST', '/api/partner/finance/settlements', partnerAToken, {
+    amount: 10,
+    paymentMethod: 'GPAY',
+    utrReference: `BLOCKED_${ts}`,
+  });
+  check(
+    '11. Disabled UPI destination reports isEnabled=false & blocks new UPI claims while preserving history',
+    disableUpi.status === 200 &&
+      partnerDisabledUpi.data?.upiSettings?.isEnabled === false &&
+      blockedClaim.status === 400 &&
+      blockedClaim.data?.code === 'UPI_DESTINATION_DISABLED' &&
+      sumAfterApp1.data?.outstandingCommission === 243.8
+  );
 
   await new Promise(resolve => server.close(resolve));
   await disconnectFinanceDb();

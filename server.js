@@ -11689,7 +11689,11 @@ app.post('/api/partner/finance/commission/dispute', authRequired, requireRoles('
 }));
 
 app.get('/api/admin/finance/upi-settings', authRequired, requireRoles('admin'), financeRoute(async () => {
-  return { upiSettings: await financeService.getAdminUpiSettings() };
+  const [upiSettings, history] = await Promise.all([
+    financeService.getAdminUpiSettings(),
+    financeService.getAdminUpiChangeHistory(50),
+  ]);
+  return { upiSettings, history };
 }));
 
 app.put('/api/admin/finance/upi-settings', authRequired, requireRoles('admin'), financeRoute(async req => {
@@ -11701,9 +11705,12 @@ app.put('/api/admin/finance/upi-settings', authRequired, requireRoles('admin'), 
     instructions: req.body?.instructions,
     paymentDeadlineDays: req.body?.paymentDeadlineDays,
     gracePeriodDays: req.body?.gracePeriodDays,
+    isEnabled: req.body?.isEnabled,
+    changeReason: req.body?.changeReason,
     adminId: req.auth.sub,
   });
-  return { success: true, upiSettings };
+  const history = await financeService.getAdminUpiChangeHistory(50);
+  return { success: true, upiSettings, history };
 }));
 
 app.get('/api/admin/finance/commission-payments', authRequired, requireRoles('admin'), financeRoute(async req => {

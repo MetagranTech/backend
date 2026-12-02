@@ -529,7 +529,8 @@ async function getPartnerFinancialSummary(partnerId) {
           instructions: upiSettings.instructions || '',
           paymentDeadlineDays: upiSettings.paymentDeadlineDays ?? 7,
           gracePeriodDays: upiSettings.gracePeriodDays ?? 3,
-          configured: Boolean(upiSettings.upiId && String(upiSettings.upiId).trim()),
+          isEnabled: upiSettings.isEnabled !== false,
+          configured: Boolean(upiSettings.upiId && String(upiSettings.upiId).trim()) && upiSettings.isEnabled !== false,
         }
       : {
           upiId: '',
@@ -539,6 +540,7 @@ async function getPartnerFinancialSummary(partnerId) {
           instructions: 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.',
           paymentDeadlineDays: 7,
           gracePeriodDays: 3,
+          isEnabled: false,
           configured: false,
         },
   };
@@ -628,6 +630,14 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
   }
 
   const account = await getOrCreatePartnerAccount(models, pid);
+  const activeUpi = await models.AdminUpiSettings.findOne({ settingsId: 'default' }).lean();
+  if ((method === 'UPI' || method === 'GPAY') && activeUpi && activeUpi.isEnabled === false) {
+    const err = new Error('Commission UPI payment destination is currently disabled by Admin.');
+    err.status = 400;
+    err.code = 'UPI_DESTINATION_DISABLED';
+    throw err;
+  }
+
   const outstandingPaise = toPaise(account.outstandingCommission);
   const claimPaise = toPaise(amt);
   if (claimPaise > outstandingPaise + 1) {
@@ -658,6 +668,8 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
     paymentMethod: method,
     utrReference: utr,
     utrReferenceNormalized: utrNormalized,
+    destinationUpiId: activeUpi?.upiId || null,
+    destinationPayeeName: activeUpi?.payeeName || null,
     paymentProofUrl: paymentProofUrl ? String(paymentProofUrl).trim() : null,
     notes: notes ? String(notes).trim() : '',
     claimType: 'PARTNER_CLAIM',
@@ -1050,10 +1062,12 @@ function formatPublicUpiSettings(doc) {
       instructions: 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.',
       paymentDeadlineDays: 7,
       gracePeriodDays: 3,
+      isEnabled: false,
       configured: false,
       updatedAt: null,
     };
   }
+  const enabled = doc.isEnabled !== false;
   return {
     upiId: doc.upiId || '',
     payeeName: doc.payeeName || '',
@@ -1062,7 +1076,8 @@ function formatPublicUpiSettings(doc) {
     instructions: doc.instructions || '',
     paymentDeadlineDays: doc.paymentDeadlineDays ?? 7,
     gracePeriodDays: doc.gracePeriodDays ?? 3,
-    configured: Boolean(doc.upiId && String(doc.upiId).trim()),
+    isEnabled: enabled,
+    configured: Boolean(doc.upiId && String(doc.upiId).trim()) && enabled,
     updatedAt: doc.updatedAt || null,
   };
 }
@@ -1073,9 +1088,31 @@ async function getAdminUpiSettings() {
   return formatPublicUpiSettings(doc);
 }
 
+async function getAdminUpiChangeHistory(limit = 50) {
+  const models = getModels();
+  const logs = await models.FinancialAuditLog.find({ action: 'ADMIN_UPI_SETTINGS_UPDATED' })
+    .sort({ createdAt: -1 })
+    .limit(Math.min(100, Math.max(1, Number(limit) || 50)))
+    .lean();
+  return logs.map(l => ({
+    auditId: l.auditId,
+    adminId: l.actorId,
+    changedAt: l.createdAt,
+    previousUpiId: l.beforeState?.upiId || '',
+    newUpiId: l.afterState?.upiId || '',
+    previousPayeeName: l.beforeState?.payeeName || '',
+    newPayeeName: l.afterState?.payeeName || '',
+    previousEnabled: l.beforeState?.isEnabled ?? null,
+    newEnabled: l.afterState?.isEnabled ?? true,
+    changeReason: l.afterState?.changeReason || '',
+  }));
+}
+
 async function getPublicUpiSettingsForPartner() {
   return getAdminUpiSettings();
 }
+
+const UPI_ID_REGEX = /^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/;
 
 async function updateAdminUpiSettings({
   upiId,
@@ -1085,12 +1122,14 @@ async function updateAdminUpiSettings({
   instructions,
   paymentDeadlineDays,
   gracePeriodDays,
+  isEnabled = true,
+  changeReason = '',
   adminId,
 } = {}) {
   const models = getModels();
   const cleanUpi = String(upiId || '').trim();
   const cleanPayee = String(payeeName || '').trim();
-  if (!cleanUpi || !cleanUpi.includes('@')) {
+  if (!cleanUpi || !UPI_ID_REGEX.test(cleanUpi)) {
     const err = new Error('A valid Admin UPI ID (e.g., name@bank) is required.');
     err.status = 400;
     throw err;
@@ -1101,8 +1140,17 @@ async function updateAdminUpiSettings({
     throw err;
   }
 
-  const deadline = Math.min(90, Math.max(1, Number(paymentDeadlineDays) || 7));
-  const grace = Math.min(60, Math.max(0, Number(gracePeriodDays) ?? 3));
+  const previous = await models.AdminUpiSettings.findOne({ settingsId: 'default' }).lean();
+  const parsedDeadline = Number(paymentDeadlineDays);
+  const deadline = Number.isFinite(parsedDeadline) && parsedDeadline >= 1
+    ? Math.min(90, Math.max(1, parsedDeadline))
+    : (previous?.paymentDeadlineDays ?? 7);
+  const parsedGrace = Number(gracePeriodDays);
+  const grace = Number.isFinite(parsedGrace) && parsedGrace >= 0
+    ? Math.min(60, Math.max(0, parsedGrace))
+    : (previous?.gracePeriodDays ?? 3);
+  const enabledFlag = isEnabled !== false && isEnabled !== 'false';
+  const cleanReason = String(changeReason || '').trim().slice(0, 300);
 
   const updated = await models.AdminUpiSettings.findOneAndUpdate(
     { settingsId: 'default' },
@@ -1115,6 +1163,8 @@ async function updateAdminUpiSettings({
         instructions: String(instructions || '').trim() || 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.',
         paymentDeadlineDays: deadline,
         gracePeriodDays: grace,
+        isEnabled: enabledFlag,
+        changeReason: cleanReason,
         updatedBy: String(adminId || 'admin'),
       },
     },
@@ -1126,11 +1176,20 @@ async function updateAdminUpiSettings({
     action: 'ADMIN_UPI_SETTINGS_UPDATED',
     actorId: String(adminId || 'admin'),
     actorRole: 'admin',
+    beforeState: previous
+      ? {
+          upiId: previous.upiId || '',
+          payeeName: previous.payeeName || '',
+          isEnabled: previous.isEnabled !== false,
+        }
+      : { upiId: '', payeeName: '', isEnabled: false },
     afterState: {
       upiId: updated.upiId,
       payeeName: updated.payeeName,
+      isEnabled: updated.isEnabled !== false,
       paymentDeadlineDays: updated.paymentDeadlineDays,
       gracePeriodDays: updated.gracePeriodDays,
+      changeReason: cleanReason,
     },
   });
 
@@ -1720,6 +1779,7 @@ module.exports = {
   reviewSettlement,
   createAdminAdjustment,
   getAdminUpiSettings,
+  getAdminUpiChangeHistory,
   getPublicUpiSettingsForPartner,
   updateAdminUpiSettings,
   recordAdminCommissionPayment,
