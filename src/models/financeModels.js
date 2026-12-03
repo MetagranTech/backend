@@ -1,4 +1,7 @@
 const mongoose = require('mongoose');
+const { supportSettingSchema } = require('./SupportSetting');
+const { supportConversationSchema } = require('./SupportConversation');
+const { supportMessageSchema } = require('./SupportMessage');
 
 function getFinanceModels(conn) {
   if (!conn) {
@@ -18,6 +21,9 @@ function getFinanceModels(conn) {
       PartnerCommissionPayment: conn.models.PartnerCommissionPayment,
       CommissionWebhookEvent: conn.models.CommissionWebhookEvent,
       AdminUpiSettings: conn.models.AdminUpiSettings,
+      SupportSetting: conn.models.SupportSetting || conn.model('SupportSetting', supportSettingSchema),
+      SupportConversation: conn.models.SupportConversation || conn.model('SupportConversation', supportConversationSchema),
+      SupportMessage: conn.models.SupportMessage || conn.model('SupportMessage', supportMessageSchema),
     };
   }
 
@@ -324,6 +330,9 @@ function getFinanceModels(conn) {
     PartnerCommissionPayment: conn.model('PartnerCommissionPayment', partnerCommissionPaymentSchema),
     CommissionWebhookEvent: conn.model('CommissionWebhookEvent', commissionWebhookEventSchema),
     AdminUpiSettings: conn.model('AdminUpiSettings', adminUpiSettingsSchema),
+    SupportSetting: conn.models.SupportSetting || conn.model('SupportSetting', supportSettingSchema),
+    SupportConversation: conn.models.SupportConversation || conn.model('SupportConversation', supportConversationSchema),
+    SupportMessage: conn.models.SupportMessage || conn.model('SupportMessage', supportMessageSchema),
   };
 }
 

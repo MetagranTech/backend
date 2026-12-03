@@ -22,4 +22,4 @@ const supportConversationSchema = new mongoose.Schema(
 supportConversationSchema.index({ updatedAt: -1, status: 1 });
 supportConversationSchema.index({ unreadByAdmin: -1, lastMessageAt: -1 });
 
-module.exports = mongoose.model('SupportConversation', supportConversationSchema);
+module.exports = { supportConversationSchema };

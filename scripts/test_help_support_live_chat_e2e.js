@@ -6,12 +6,11 @@ const http = require('http');
 const jwt = require('jsonwebtoken');
 
 const config = require('../src/config');
+const mongoose = require('mongoose');
 const { connectDb, disconnectDb } = require('../src/db');
-const { connectFinanceDb, disconnectFinanceDb } = require('../src/financeDb');
+const { connectFinanceDb, disconnectFinanceDb, getFinanceConnection } = require('../src/financeDb');
+const { getFinanceModels } = require('../src/models/financeModels');
 const User = require('../src/models/User');
-const PlatformSetting = require('../src/models/PlatformSetting');
-const SupportConversation = require('../src/models/SupportConversation');
-const SupportMessage = require('../src/models/SupportMessage');
 const AuditLog = require('../src/models/AuditLog');
 const { app } = require('../server');
 
@@ -91,9 +90,24 @@ async function run() {
   let cust1;
   let cust2;
 
-  // Snapshot existing global_config so we restore cleanly
-  const prevSetting = await PlatformSetting.findOne({ key: 'global_config' }).lean();
-  const auditIdFilter = [];
+  const financeConn = getFinanceConnection();
+  const { SupportSetting, SupportConversation, SupportMessage } = getFinanceModels(financeConn);
+  const financeDbName = financeConn?.db?.databaseName || financeConn?.name;
+  const primaryDbName = mongoose.connection?.db?.databaseName || mongoose.connection?.name;
+
+  check(
+    'Support models bound to second database (homestepin_finance) while User stays on primary DB',
+    financeDbName === 'homestepin_finance' &&
+      SupportSetting.db.name === 'homestepin_finance' &&
+      SupportConversation.db.name === 'homestepin_finance' &&
+      SupportMessage.db.name === 'homestepin_finance' &&
+      User.db.name === primaryDbName &&
+      primaryDbName !== financeDbName,
+    `primary=${primaryDbName}, finance=${financeDbName}`
+  );
+
+  // Snapshot existing support_config in finance DB so we restore cleanly
+  const prevSetting = await SupportSetting.findOne({ key: 'support_config' }).lean();
 
   try {
     adminUser = await User.create({
@@ -232,6 +246,17 @@ async function run() {
       Boolean(delAudit) && !JSON.stringify(delAudit).includes('Hello support'),
       delAudit ? 'found' : 'missing'
     );
+
+    // Verify no duplicate support collections exist in primary database
+    const primaryCols = await mongoose.connection.db.listCollections().toArray();
+    const primaryColNames = primaryCols.map((c) => c.name);
+    check(
+      'No supportconversations/supportmessages/supportsettings duplicated in primary database',
+      !primaryColNames.includes('supportconversations') &&
+        !primaryColNames.includes('supportmessages') &&
+        !primaryColNames.includes('supportsettings'),
+      `primaryCols=${primaryColNames.join(',')}`
+    );
   } finally {
     // Cleanup synthetic test artifacts
     const cIds = [cust1 && String(cust1._id), cust2 && String(cust2._id)].filter(Boolean);
@@ -243,8 +268,8 @@ async function run() {
       await AuditLog.deleteMany({ actor: String(adminUser._id) }).catch(() => {});
     }
     if (prevSetting) {
-      await PlatformSetting.findOneAndUpdate(
-        { key: 'global_config' },
+      await SupportSetting.findOneAndUpdate(
+        { key: 'support_config' },
         {
           $set: {
             supportPhone: prevSetting.supportPhone,

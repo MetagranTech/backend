@@ -48,8 +48,6 @@ const HomeServiceRecord = require('./src/models/HomeServiceRecord');
 const ServiceGuarantee = require('./src/models/ServiceGuarantee');
 const IdempotencyKey = require('./src/models/IdempotencyKey');
 const PlatformSetting = require('./src/models/PlatformSetting');
-const SupportConversation = require('./src/models/SupportConversation');
-const SupportMessage = require('./src/models/SupportMessage');
 const ServiceArea = require('./src/models/ServiceArea');
 const OutOfAreaAttempt = require('./src/models/OutOfAreaAttempt');
 const {
@@ -16192,7 +16190,21 @@ app.put('/api/admin/settings', authRequired, requireRoles('admin'), async (req, 
   return res.json({ success: true, settings });
 });
 
-// ── 16b. Help & Support Settings & Live Support Chat ─────────────────────────
+// ── 16b. Help & Support Settings & Live Support Chat (Second DB: homestepin_finance) ──
+let loggedSupportStorageDb = false;
+function getSupportFinanceModels() {
+  const { getFinanceConnection } = require('./src/financeDb');
+  const { getFinanceModels } = require('./src/models/financeModels');
+  const conn = getFinanceConnection();
+  const dbName = conn?.db?.databaseName || conn?.name || 'unknown';
+  if (!loggedSupportStorageDb) {
+    loggedSupportStorageDb = true;
+    console.log(`[SupportStorage] Using second MongoDB database: ${dbName}`);
+  }
+  const { SupportSetting, SupportConversation, SupportMessage } = getFinanceModels(conn);
+  return { SupportSetting, SupportConversation, SupportMessage, dbName };
+}
+
 function serializeSupportSettings(doc) {
   return {
     supportPhone: String(doc?.supportPhone || '+91 80 6900 4746'),
@@ -16225,9 +16237,10 @@ function checkSupportChatRateLimit(userId) {
 
 app.get('/api/support/settings', async (_req, res) => {
   try {
-    let settings = await PlatformSetting.findOne({ key: 'global_config' }).lean();
+    const { SupportSetting } = getSupportFinanceModels();
+    let settings = await SupportSetting.findOne({ key: 'support_config' }).lean();
     if (!settings) {
-      settings = await PlatformSetting.create({ key: 'global_config' });
+      settings = await SupportSetting.create({ key: 'support_config' });
     }
     return res.json({
       success: true,
@@ -16241,9 +16254,10 @@ app.get('/api/support/settings', async (_req, res) => {
 
 app.get('/api/admin/support/settings', authRequired, requireRoles('admin'), async (_req, res) => {
   try {
-    let settings = await PlatformSetting.findOne({ key: 'global_config' }).lean();
+    const { SupportSetting } = getSupportFinanceModels();
+    let settings = await SupportSetting.findOne({ key: 'support_config' }).lean();
     if (!settings) {
-      settings = await PlatformSetting.create({ key: 'global_config' });
+      settings = await SupportSetting.create({ key: 'support_config' });
     }
     return res.json({
       success: true,
@@ -16279,8 +16293,9 @@ app.put('/api/admin/support/settings', authRequired, requireRoles('admin'), asyn
       });
     }
 
-    const updated = await PlatformSetting.findOneAndUpdate(
-      { key: 'global_config' },
+    const { SupportSetting } = getSupportFinanceModels();
+    const updated = await SupportSetting.findOneAndUpdate(
+      { key: 'support_config' },
       {
         $set: {
           supportPhone: supportPhone || '',
@@ -16313,6 +16328,7 @@ app.put('/api/admin/support/settings', authRequired, requireRoles('admin'), asyn
 });
 
 async function getOrCreateCustomerSupportConversation(customerId) {
+  const { SupportConversation } = getSupportFinanceModels();
   const cid = String(customerId);
   let conv = await SupportConversation.findOne({ customerId: cid }).lean();
   if (conv) return conv;
@@ -16349,6 +16365,7 @@ app.get('/api/customer/support-chat/conversation', authRequired, requireRoles('c
 
 app.get('/api/customer/support-chat/messages', authRequired, requireRoles('customer'), async (req, res) => {
   try {
+    const { SupportMessage } = getSupportFinanceModels();
     const conversation = await getOrCreateCustomerSupportConversation(req.auth.sub);
     const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
@@ -16378,6 +16395,7 @@ app.get('/api/customer/support-chat/messages', authRequired, requireRoles('custo
 
 app.post('/api/customer/support-chat/messages', authRequired, requireRoles('customer'), async (req, res) => {
   try {
+    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
     const customerId = String(req.auth.sub);
     if (!checkSupportChatRateLimit(customerId)) {
       return res.status(429).json({ error: 'Too many messages sent. Please wait a moment.' });
@@ -16477,6 +16495,7 @@ app.post('/api/customer/support-chat/messages', authRequired, requireRoles('cust
 
 app.get('/api/customer/support-chat/unread', authRequired, requireRoles('customer'), async (req, res) => {
   try {
+    const { SupportConversation } = getSupportFinanceModels();
     const conv = await SupportConversation.findOne({ customerId: String(req.auth.sub) }).lean();
     return res.json({ success: true, unreadCount: Number(conv?.unreadByCustomer || 0) });
   } catch (err) {
@@ -16486,6 +16505,7 @@ app.get('/api/customer/support-chat/unread', authRequired, requireRoles('custome
 
 app.post('/api/customer/support-chat/read', authRequired, requireRoles('customer'), async (req, res) => {
   try {
+    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
     const customerId = String(req.auth.sub);
     const conv = await SupportConversation.findOne({ customerId }).lean();
     if (!conv) return res.json({ success: true });
@@ -16508,6 +16528,7 @@ app.post('/api/customer/support-chat/read', authRequired, requireRoles('customer
 
 app.get('/api/admin/support-chat/conversations', authRequired, requireRoles('admin'), async (req, res) => {
   try {
+    const { SupportConversation } = getSupportFinanceModels();
     const search = String(req.query.search || '').trim();
     const filterMode = String(req.query.filter || 'all').toLowerCase();
     const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
@@ -16552,6 +16573,7 @@ app.get('/api/admin/support-chat/conversations', authRequired, requireRoles('adm
 
 app.get('/api/admin/support-chat/conversations/:conversationId/messages', authRequired, requireRoles('admin'), async (req, res) => {
   try {
+    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
     const conv = await SupportConversation.findOne({ conversationId: req.params.conversationId }).lean();
     if (!conv) {
       return res.status(404).json({ error: 'Conversation not found.' });
@@ -16589,6 +16611,7 @@ app.get('/api/admin/support-chat/conversations/:conversationId/messages', authRe
 
 app.post('/api/admin/support-chat/conversations/:conversationId/messages', authRequired, requireRoles('admin'), async (req, res) => {
   try {
+    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
     const adminId = String(req.auth.sub);
     const text = sanitizeChatText(req.body?.text);
     if (!text) {
@@ -16678,6 +16701,7 @@ app.post('/api/admin/support-chat/conversations/:conversationId/messages', authR
 
 app.post('/api/admin/support-chat/conversations/:conversationId/read', authRequired, requireRoles('admin'), async (req, res) => {
   try {
+    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
     const conv = await SupportConversation.findOne({ conversationId: req.params.conversationId }).lean();
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
     const now = new Date();
@@ -16700,6 +16724,7 @@ app.post('/api/admin/support-chat/conversations/:conversationId/read', authRequi
 
 app.post('/api/admin/support-chat/conversations/:conversationId/keep', authRequired, requireRoles('admin'), async (req, res) => {
   try {
+    const { SupportConversation } = getSupportFinanceModels();
     const updated = await SupportConversation.findOneAndUpdate(
       { conversationId: req.params.conversationId },
       { $set: { status: 'KEPT', keptByAdminId: String(req.auth.sub), keptAt: new Date() } },
@@ -16715,6 +16740,7 @@ app.post('/api/admin/support-chat/conversations/:conversationId/keep', authRequi
 
 app.delete('/api/admin/support-chat/conversations/:conversationId', authRequired, requireRoles('admin'), async (req, res) => {
   try {
+    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
     if (req.body?.confirmDelete !== true) {
       return res.status(400).json({ error: 'Explicit confirmation (confirmDelete: true) is required to permanently delete chat history.' });
     }

@@ -24,4 +24,4 @@ supportMessageSchema.index(
   { unique: true, partialFilterExpression: { clientMessageId: { $type: 'string' } } }
 );
 
-module.exports = mongoose.model('SupportMessage', supportMessageSchema);
+module.exports = { supportMessageSchema };
