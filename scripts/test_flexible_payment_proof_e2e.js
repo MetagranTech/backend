@@ -62,6 +62,44 @@ async function request(method, reqPath, token, body) {
   });
 }
 
+async function multipartUpload(reqPath, token, fieldName, fileName, contentType, buffer) {
+  return new Promise((resolve, reject) => {
+    const boundary = '----HomeStepInTestBoundary7MA4YWxkTrZu0gW';
+    const head = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${fieldName}"; filename="${fileName}"\r\nContent-Type: ${contentType}\r\n\r\n`,
+      'utf8'
+    );
+    const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+    const body = Buffer.concat([head, buffer, tail]);
+    const url = new URL(reqPath, baseUrl);
+    const req = http.request(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': body.length,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      },
+      res => {
+        let raw = '';
+        res.on('data', chunk => (raw += chunk));
+        res.on('end', () => {
+          try {
+            resolve({ status: res.statusCode, data: raw ? JSON.parse(raw) : {} });
+          } catch {
+            resolve({ status: res.statusCode, raw });
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
 async function run() {
   await connectDb();
   await connectFinanceDb();
@@ -165,6 +203,22 @@ async function run() {
   };
 
   try {
+    // Multipart Upload Validation Tests: valid PNG, invalid magic bytes, oversized (>8MB), unauth
+    const validPngBuf = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    const upOk = await multipartUpload('/api/partner/finance/settlements/upload-proof', partnerToken, 'screenshot', 'proof.png', 'image/png', validPngBuf);
+    const upBadType = await multipartUpload('/api/partner/finance/settlements/upload-proof', partnerToken, 'screenshot', 'fake.png', 'image/png', Buffer.from('NOT_A_REAL_PNG_FILE'));
+    const upOversized = await multipartUpload('/api/partner/finance/settlements/upload-proof', partnerToken, 'screenshot', 'huge.png', 'image/png', Buffer.alloc(8 * 1024 * 1024 + 100, 0));
+    const upUnauth = await multipartUpload('/api/partner/finance/settlements/upload-proof', null, 'screenshot', 'proof.png', 'image/png', validPngBuf);
+    check(
+      'Multipart upload: valid PNG succeeds, invalid magic bytes (400), >8MB (400), unauth (401)',
+      upOk.status === 200 &&
+        String(upOk.data?.secureUrl || '').startsWith('https://res.cloudinary.com/') &&
+        String(upOk.data?.publicId || '').startsWith('homestepin/payment-proofs/') &&
+        upBadType.status === 400 &&
+        upOversized.status === 400 &&
+        upUnauth.status === 401
+    );
+
     // Case 2: Screenshot only (no UTR) -> accepted & Admin confirms with Cloudinary upload
     const ssOnlyRes = await request('POST', '/api/partner/finance/settlements', partnerToken, {
       amount: 40,

@@ -12011,43 +12011,60 @@ const paymentProofMulter = multer({
   limits: { fileSize: 8 * 1024 * 1024 },
 });
 
+function hasValidImageMagicBytes(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+  // WEBP: RIFF....WEBP
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp';
+  return null;
+}
+
 app.post(
   '/api/partner/finance/settlements/upload-proof',
   authRequired,
   requireRoles('worker', 'partner'),
-  paymentProofMulter.single('screenshot'),
+  (req, res, next) => {
+    paymentProofMulter.single('screenshot')(req, res, err => {
+      if (err) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          return res.status(400).json({ error: 'Screenshot file size must be 8 MB or less.', code: 'FILE_TOO_LARGE' });
+        }
+        return res.status(400).json({ error: err.message || 'Invalid multipart image upload.' });
+      }
+      return next();
+    });
+  },
   financeRoute(async req => {
     const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
     const file = req.file;
     if (!file || !file.buffer || file.buffer.length === 0) {
       const err = new Error('Payment screenshot image file is required.');
       err.status = 400;
+      err.code = 'MISSING_SCREENSHOT_FILE';
       throw err;
     }
     const mime = String(file.mimetype || '').toLowerCase();
-    const ext =
-      mime === 'image/png'
-        ? 'png'
-        : mime === 'image/webp'
-          ? 'webp'
-          : mime === 'image/jpeg' || mime === 'image/jpg'
-            ? 'jpg'
-            : null;
-    if (!ext) {
-      const err = new Error('Unsupported image format. Please upload a JPG, PNG, or WEBP screenshot.');
+    const validMime = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mime);
+    const magicExt = hasValidImageMagicBytes(file.buffer);
+    if (!validMime || !magicExt) {
+      const err = new Error('Invalid image file. Only genuine JPG, PNG, or WEBP screenshots are supported.');
       err.status = 400;
+      err.code = 'INVALID_IMAGE_TYPE';
       throw err;
     }
-    const uploadDir = path.join(__dirname, 'uploads', 'payment-proofs');
-    fs.mkdirSync(uploadDir, { recursive: true });
     const safePartner = String(partnerId).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const fileName = `proof_${safePartner}_${Date.now()}.${ext}`;
-    const destPath = path.join(uploadDir, fileName);
-    fs.writeFileSync(destPath, file.buffer);
+    const uploaded = await cloudinaryService.uploadPaymentProof(file.buffer, {
+      public_id: `proof_${safePartner}_${Date.now()}`,
+    });
     return {
       success: true,
-      tempProofUrl: `/uploads/payment-proofs/${fileName}`,
-      fileName,
+      secureUrl: uploaded.secure_url,
+      publicId: uploaded.public_id,
+      resourceType: uploaded.resource_type || 'image',
+      tempProofUrl: uploaded.secure_url,
     };
   })
 );
@@ -12061,6 +12078,8 @@ app.post('/api/partner/finance/settlements', authRequired, requireRoles('worker'
     paymentMethod: req.body?.paymentMethod,
     utrReference: req.body?.utrReference,
     paymentProofUrl: req.body?.paymentProofUrl,
+    cloudinaryPublicId: req.body?.cloudinaryPublicId,
+    cloudinaryResourceType: req.body?.cloudinaryResourceType,
     paymentDate: req.body?.paymentDate,
     notes: req.body?.notes,
     idempotencyKey: req.body?.idempotencyKey,

@@ -665,7 +665,7 @@ async function getPartnerFinancialHistory(partnerId, { page = 1, limit = 20, sta
   };
 }
 
-async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrReference, paymentProofUrl, paymentDate, notes, idempotencyKey }) {
+async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrReference, paymentProofUrl, cloudinaryPublicId, cloudinaryResourceType, paymentDate, notes, idempotencyKey }) {
   const models = getModels();
   const pid = String(partnerId);
   const amt = roundInr(amount);
@@ -735,6 +735,11 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
     }
   }
 
+  const cleanCloudinaryId =
+    proof && proof.includes('res.cloudinary.com') && String(cloudinaryPublicId || '').startsWith('homestepin/payment-proofs/')
+      ? String(cloudinaryPublicId).trim()
+      : null;
+
   // Always created as PENDING — never auto-marked as received!
   const settlement = await models.PartnerAdminSettlement.create({
     settlementId: genId('settle'),
@@ -748,10 +753,12 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
     destinationUpiId: activeUpi?.upiId || null,
     destinationPayeeName: activeUpi?.payeeName || null,
     paymentProofUrl: proof || null,
-    proofStorageStatus: proof
-      ? proof.includes('res.cloudinary.com')
-        ? 'CLOUDINARY_STORED'
-        : 'TEMPORARY'
+    cloudinaryPublicId: cleanCloudinaryId,
+    cloudinaryFolder: cleanCloudinaryId ? 'homestepin/payment-proofs' : null,
+    cloudinaryResourceType: cleanCloudinaryId ? String(cloudinaryResourceType || 'image') : null,
+    cloudinaryUploadedAt: cleanCloudinaryId ? new Date() : null,
+    proofStorageStatus: cleanCloudinaryId || (proof && proof.includes('res.cloudinary.com'))
+      ? 'CLOUDINARY_STORED'
       : 'TEMPORARY',
     paymentDate: paymentDate && !Number.isNaN(Date.parse(String(paymentDate))) ? new Date(String(paymentDate)) : new Date(),
     notes: notes ? String(notes).trim() : '',
