@@ -11754,7 +11754,28 @@ app.get('/api/admin/finance/partners', authRequired, requireRoles('admin'), fina
 }));
 
 app.get('/api/admin/finance/partners/:partnerId', authRequired, requireRoles('admin'), financeRoute(async req => {
-  const detail = await financeService.getAdminPartnerAccount(req.params.partnerId);
+  const { section, page, limit } = req.query;
+  const allowedSections = ['cod', 'commission', 'settlements', 'earnings'];
+  const sectionStr = section ? String(section).trim() : undefined;
+  if (sectionStr && !allowedSections.includes(sectionStr)) {
+    const err = new Error('Invalid section parameter.');
+    err.status = 400;
+    err.code = 'INVALID_SECTION';
+    throw err;
+  }
+  const pageNum = page !== undefined && String(page).trim() !== '' ? Math.max(1, parseInt(String(page), 10) || 1) : 1;
+  const limitNum = limit !== undefined && String(limit).trim() !== '' ? Math.min(100, Math.max(1, parseInt(String(limit), 10) || 50)) : (sectionStr ? 50 : 20);
+
+  const detail = await financeService.getAdminPartnerAccount(req.params.partnerId, {
+    section: sectionStr,
+    page: pageNum,
+    limit: limitNum,
+  });
+
+  if (sectionStr) {
+    return detail;
+  }
+
   const workerUser = await findUserByIdOrIdentifier(req.params.partnerId).catch(() => null);
   const bookingIds = Array.from(
     new Set((detail.earnings || []).map(e => String(e.bookingId || '')).filter(Boolean))
@@ -11959,7 +11980,16 @@ app.get('/api/partner/finance/summary', authRequired, requireRoles('worker', 'pa
 }));
 
 app.get('/api/partner/finance/history', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
-  const { page, limit, startDate, endDate } = req.query;
+  const { page, limit, startDate, endDate, section } = req.query;
+
+  const allowedSections = ['transactions', 'settlements', 'ledger'];
+  const sectionStr = section ? String(section).trim() : undefined;
+  if (sectionStr && !allowedSections.includes(sectionStr)) {
+    const err = new Error('Invalid section parameter.');
+    err.status = 400;
+    err.code = 'INVALID_SECTION';
+    throw err;
+  }
 
   let pageNum = 1;
   if (page !== undefined && String(page).trim() !== '') {
@@ -12002,6 +12032,7 @@ app.get('/api/partner/finance/history', authRequired, requireRoles('worker', 'pa
     limit: limitNum,
     startDate: startDate ? String(startDate).trim() : undefined,
     endDate: endDate ? String(endDate).trim() : undefined,
+    section: sectionStr,
   });
 }));
 

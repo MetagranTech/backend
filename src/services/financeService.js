@@ -614,11 +614,12 @@ async function getPartnerFinancialSummary(partnerId) {
   };
 }
 
-async function getPartnerFinancialHistory(partnerId, { page = 1, limit = 20, startDate, endDate } = {}) {
+async function getPartnerFinancialHistory(partnerId, { page = 1, limit = 20, startDate, endDate, section } = {}) {
   const models = getModels();
   const pid = String(partnerId);
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
+  const skipNum = (pageNum - 1) * limitNum;
 
   const query = { partnerId: pid };
   if (startDate || endDate) {
@@ -631,29 +632,66 @@ async function getPartnerFinancialHistory(partnerId, { page = 1, limit = 20, sta
     }
   }
 
-  const [earnings, total, settlements, ledger] = await Promise.all([
+  const mapTx = e => ({
+    earningId: e.earningId,
+    bookingId: e.bookingId,
+    service: e.service,
+    codCollectedAmount: roundInr(e.grossAmount),
+    commissionRatePercent: roundInr(e.commissionRatePercent),
+    commissionAmount: roundInr(e.commissionAmount),
+    netAmount: roundInr(e.netAmount),
+    status: e.status,
+    transactionDate: e.earnedAt,
+  });
+
+  if (section === 'transactions') {
+    const [earnings, total] = await Promise.all([
+      models.PartnerEarning.find(query).sort({ earnedAt: -1, _id: -1 }).skip(skipNum).limit(limitNum).lean(),
+      models.PartnerEarning.countDocuments(query),
+    ]);
+    return {
+      transactions: earnings.map(mapTx),
+      pagination: { page: pageNum, limit: limitNum, total, totalPages: Math.ceil(total / limitNum) || 1 },
+    };
+  }
+
+  if (section === 'settlements') {
+    const [settlements, total] = await Promise.all([
+      models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1, _id: -1 }).skip(skipNum).limit(limitNum).lean(),
+      models.PartnerAdminSettlement.countDocuments({ partnerId: pid }),
+    ]);
+    return {
+      settlements,
+      pagination: { page: pageNum, limit: limitNum, total, totalPages: Math.ceil(total / limitNum) || 1 },
+    };
+  }
+
+  if (section === 'ledger') {
+    const [ledger, total] = await Promise.all([
+      models.FinancialLedger.find({ partnerId: pid }).sort({ createdAt: -1, _id: -1 }).skip(skipNum).limit(limitNum).lean(),
+      models.FinancialLedger.countDocuments({ partnerId: pid }),
+    ]);
+    return {
+      ledger,
+      pagination: { page: pageNum, limit: limitNum, total, totalPages: Math.ceil(total / limitNum) || 1 },
+    };
+  }
+
+  const [earnings, total, settlements, settlementsTotal, ledger, ledgerTotal] = await Promise.all([
     models.PartnerEarning.find(query)
-      .sort({ earnedAt: -1 })
-      .skip((pageNum - 1) * limitNum)
+      .sort({ earnedAt: -1, _id: -1 })
+      .skip(skipNum)
       .limit(limitNum)
       .lean(),
     models.PartnerEarning.countDocuments(query),
-    models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1 }).limit(50).lean(),
-    models.FinancialLedger.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(50).lean(),
+    models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1, _id: -1 }).limit(limitNum).lean(),
+    models.PartnerAdminSettlement.countDocuments({ partnerId: pid }),
+    models.FinancialLedger.find({ partnerId: pid }).sort({ createdAt: -1, _id: -1 }).limit(limitNum).lean(),
+    models.FinancialLedger.countDocuments({ partnerId: pid }),
   ]);
 
   return {
-    transactions: earnings.map(e => ({
-      earningId: e.earningId,
-      bookingId: e.bookingId,
-      service: e.service,
-      codCollectedAmount: roundInr(e.grossAmount),
-      commissionRatePercent: roundInr(e.commissionRatePercent),
-      commissionAmount: roundInr(e.commissionAmount),
-      netAmount: roundInr(e.netAmount),
-      status: e.status,
-      transactionDate: e.earnedAt,
-    })),
+    transactions: earnings.map(mapTx),
     settlements,
     ledger,
     pagination: {
@@ -661,6 +699,18 @@ async function getPartnerFinancialHistory(partnerId, { page = 1, limit = 20, sta
       limit: limitNum,
       total,
       totalPages: Math.ceil(total / limitNum) || 1,
+    },
+    settlementsPagination: {
+      page: 1,
+      limit: limitNum,
+      total: settlementsTotal,
+      totalPages: Math.ceil(settlementsTotal / limitNum) || 1,
+    },
+    ledgerPagination: {
+      page: 1,
+      limit: limitNum,
+      total: ledgerTotal,
+      totalPages: Math.ceil(ledgerTotal / limitNum) || 1,
     },
   };
 }
@@ -1081,17 +1131,117 @@ async function getAdminFinanceOverview() {
   };
 }
 
-async function getAdminPartnerAccount(partnerId) {
+const COMMISSION_LEDGER_ENTRY_TYPES = [
+  'COMMISSION_ACCRUED',
+  'COMMISSION_PAYMENT_UPI',
+  'COMMISSION_PAYMENT_RAZORPAY',
+  'MANUAL_ADD',
+  'MANUAL_SUBTRACT',
+  'ADJUSTMENT_CREDIT',
+  'ADJUSTMENT_DEBIT',
+  'COMMISSION_WAIVER',
+  'COMMISSION_CORRECTION',
+];
+
+async function getAdminPartnerAccount(partnerId, { section, page = 1, limit = 50 } = {}) {
   const models = getModels();
   const pid = String(partnerId);
+  const pageNum = Math.max(1, parseInt(page, 10) || 1);
+  const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 50));
+  const skipNum = (pageNum - 1) * limitNum;
+
+  if (section === 'cod') {
+    const codTotal = await models.CODCollection.countDocuments({ partnerId: pid });
+    if (codTotal > 0) {
+      const codCollections = await models.CODCollection.find({ partnerId: pid })
+        .sort({ collectedAt: -1, createdAt: -1, _id: -1 })
+        .skip(skipNum)
+        .limit(limitNum)
+        .lean();
+      return {
+        codHistory: codCollections,
+        earnings: [],
+        pagination: { page: pageNum, limit: limitNum, total: codTotal, totalPages: Math.ceil(codTotal / limitNum) || 1 },
+      };
+    }
+    const codEarningQuery = { partnerId: pid, $or: [{ paymentMethod: 'COD' }, { paymentMethod: { $exists: false } }] };
+    const [codEarnings, fallbackTotal] = await Promise.all([
+      models.PartnerEarning.find(codEarningQuery).sort({ earnedAt: -1, _id: -1 }).skip(skipNum).limit(limitNum).lean(),
+      models.PartnerEarning.countDocuments(codEarningQuery),
+    ]);
+    return {
+      codHistory: [],
+      earnings: codEarnings,
+      pagination: { page: pageNum, limit: limitNum, total: fallbackTotal, totalPages: Math.ceil(fallbackTotal / limitNum) || 1 },
+    };
+  }
+
+  if (section === 'commission') {
+    const ledgerQuery = { partnerId: pid, entryType: { $in: COMMISSION_LEDGER_ENTRY_TYPES } };
+    const [ledger, total] = await Promise.all([
+      models.FinancialLedger.find(ledgerQuery).sort({ createdAt: -1, _id: -1 }).skip(skipNum).limit(limitNum).lean(),
+      models.FinancialLedger.countDocuments(ledgerQuery),
+    ]);
+    const bookingIds = Array.from(new Set(ledger.map(l => String(l.bookingId || '')).filter(Boolean)));
+    const earnings = bookingIds.length
+      ? await models.PartnerEarning.find({ partnerId: pid, bookingId: { $in: bookingIds } }).lean()
+      : [];
+    return {
+      ledger,
+      earnings,
+      pagination: { page: pageNum, limit: limitNum, total, totalPages: Math.ceil(total / limitNum) || 1 },
+    };
+  }
+
+  if (section === 'settlements') {
+    const [settlements, total] = await Promise.all([
+      models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1, _id: -1 }).skip(skipNum).limit(limitNum).lean(),
+      models.PartnerAdminSettlement.countDocuments({ partnerId: pid }),
+    ]);
+    return {
+      settlements,
+      pagination: { page: pageNum, limit: limitNum, total, totalPages: Math.ceil(total / limitNum) || 1 },
+    };
+  }
+
+  if (section === 'earnings') {
+    const [earnings, total] = await Promise.all([
+      models.PartnerEarning.find({ partnerId: pid }).sort({ earnedAt: -1, _id: -1 }).skip(skipNum).limit(limitNum).lean(),
+      models.PartnerEarning.countDocuments({ partnerId: pid }),
+    ]);
+    return {
+      earnings,
+      pagination: { page: pageNum, limit: limitNum, total, totalPages: Math.ceil(total / limitNum) || 1 },
+    };
+  }
+
+  const initialLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
   const rawAccount = await models.PartnerFinancialAccount.findOne({ partnerId: pid }).lean();
-  const [earnings, codCollections, settlements, adjustments, ledger, historicalRazorpayPayments] = await Promise.all([
-    models.PartnerEarning.find({ partnerId: pid }).sort({ earnedAt: -1 }).limit(200).lean(),
-    models.CODCollection.find({ partnerId: pid }).sort({ collectedAt: -1 }).limit(200).lean(),
-    models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1 }).limit(200).lean(),
-    models.FinancialAdjustment.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(200).lean(),
-    models.FinancialLedger.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(300).lean(),
-    models.PartnerCommissionPayment.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(100).lean(),
+  const [
+    earnings,
+    earningsTotal,
+    codCollections,
+    codTotal,
+    settlements,
+    settlementsTotal,
+    adjustments,
+    ledger,
+    commissionTotal,
+    historicalRazorpayPayments,
+  ] = await Promise.all([
+    models.PartnerEarning.find({ partnerId: pid }).sort({ earnedAt: -1, _id: -1 }).limit(initialLimit).lean(),
+    models.PartnerEarning.countDocuments({ partnerId: pid }),
+    models.CODCollection.find({ partnerId: pid }).sort({ collectedAt: -1, createdAt: -1, _id: -1 }).limit(initialLimit).lean(),
+    models.CODCollection.countDocuments({ partnerId: pid }),
+    models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1, _id: -1 }).limit(initialLimit).lean(),
+    models.PartnerAdminSettlement.countDocuments({ partnerId: pid }),
+    models.FinancialAdjustment.find({ partnerId: pid }).sort({ createdAt: -1, _id: -1 }).limit(initialLimit).lean(),
+    models.FinancialLedger.find({ partnerId: pid, entryType: { $in: COMMISSION_LEDGER_ENTRY_TYPES } })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(initialLimit)
+      .lean(),
+    models.FinancialLedger.countDocuments({ partnerId: pid, entryType: { $in: COMMISSION_LEDGER_ENTRY_TYPES } }),
+    models.PartnerCommissionPayment.find({ partnerId: pid }).sort({ createdAt: -1, _id: -1 }).limit(initialLimit).lean(),
   ]);
 
   let account = rawAccount;
@@ -1099,6 +1249,8 @@ async function getAdminPartnerAccount(partnerId) {
     const { enrichedAccounts } = await computeAuthoritativePartnerLedgers(models, [rawAccount]);
     account = enrichedAccounts[0] || rawAccount;
   }
+
+  const effectiveCodTotal = codTotal > 0 ? codTotal : earningsTotal;
 
   return {
     account,
@@ -1108,6 +1260,12 @@ async function getAdminPartnerAccount(partnerId) {
     adjustments,
     ledger,
     historicalRazorpayPayments,
+    pagination: {
+      cod: { page: 1, limit: initialLimit, total: effectiveCodTotal, totalPages: Math.ceil(effectiveCodTotal / initialLimit) || 1 },
+      commission: { page: 1, limit: initialLimit, total: commissionTotal, totalPages: Math.ceil(commissionTotal / initialLimit) || 1 },
+      settlements: { page: 1, limit: initialLimit, total: settlementsTotal, totalPages: Math.ceil(settlementsTotal / initialLimit) || 1 },
+      earnings: { page: 1, limit: initialLimit, total: earningsTotal, totalPages: Math.ceil(earningsTotal / initialLimit) || 1 },
+    },
   };
 }
 
