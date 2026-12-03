@@ -254,6 +254,7 @@ async function run() {
       prof1.data?.codHistory?.[0]?.amount === 1000 &&
       (prof1.data?.ledger?.length || 0) >= 1 &&
       prof1.data?.settlements?.[0]?.paymentProofUrl === tempProofUrl &&
+      prof1.data?.settlements?.[0]?.proofStorageStatus === 'TEMPORARY' &&
       prof1.data?.settlements?.[0]?.notes === 'Paid ₹100 via GPay' &&
       prof1.data?.account?.outstandingCommission === 200
   );
@@ -282,6 +283,7 @@ async function run() {
     '11. Cloudinary failure causes no confirmation, no deduction (still ₹200), and preserves temp screenshot',
     cloudinaryFailCaught &&
       afterFailSett?.status === 'PENDING' &&
+      afterFailSett?.proofStorageStatus === 'UPLOAD_FAILED' &&
       afterFailSummary.data?.outstandingCommission === 200 &&
       fs.existsSync(tempFilePath)
   );
@@ -340,6 +342,7 @@ async function run() {
         conf3.data?.alreadyConfirmed === true &&
         ledgerPayments.length === 1 &&
         conf1.data?.settlement?.cloudinaryPublicId === `homestepin/payment-proofs/proof_${sid1}` &&
+        conf1.data?.settlement?.proofStorageStatus === 'CLOUDINARY_STORED' &&
         String(conf1.data?.settlement?.paymentProofUrl || '').startsWith('https://res.cloudinary.com/') &&
         sumAfterConfirm.data?.outstandingCommission === 100 &&
         !fs.existsSync(tempFilePath),
@@ -347,6 +350,82 @@ async function run() {
     );
   } finally {
     cloudinaryService.cloudinary.uploader.upload_stream = origUploadStream;
+  }
+
+  // 17, 19, 12-16 & 18: Delete proof RBAC, Cloudinary failure preservation, Admin Delete Proof, and idempotency
+  const unauthDel = await request(
+    'DELETE',
+    `/api/admin/finance/partners/${encodeURIComponent(partner1.customId)}/settlements/${sid1}/proof`,
+    partner1Token
+  );
+  check('17. Unauthorized partner cannot delete payment proof (403)', unauthDel.status === 403);
+
+  const origDestroy = cloudinaryService.cloudinary.uploader.destroy;
+  let destroyFailCaught = false;
+  cloudinaryService.cloudinary.uploader.destroy = async () => {
+    throw new Error('Simulated Cloudinary delete failure');
+  };
+  try {
+    const failDelRes = await request(
+      'DELETE',
+      `/api/admin/finance/partners/${encodeURIComponent(partner1.customId)}/settlements/${sid1}/proof`,
+      adminToken
+    );
+    destroyFailCaught = failDelRes.status >= 500;
+  } finally {
+    cloudinaryService.cloudinary.uploader.destroy = origDestroy;
+  }
+  const afterDelFailSett = await models.PartnerAdminSettlement.findOne({ settlementId: sid1 }).lean();
+  const afterDelFailSum = await request('GET', '/api/partner/finance/summary', partner1Token);
+  check(
+    '19. Cloudinary delete failure records DELETE_FAILED and preserves financial history (status APPROVED, ₹100)',
+    destroyFailCaught &&
+      afterDelFailSett?.proofStorageStatus === 'DELETE_FAILED' &&
+      afterDelFailSett?.status === 'APPROVED' &&
+      afterDelFailSum.data?.outstandingCommission === 100
+  );
+
+  let destroyCalls = 0;
+  cloudinaryService.cloudinary.uploader.destroy = async (publicId, opts) => {
+    destroyCalls += 1;
+    check('Delete targets expected Cloudinary folder and image resource_type', publicId === `homestepin/payment-proofs/proof_${sid1}` && opts?.resource_type === 'image');
+    return { result: 'ok' };
+  };
+  try {
+    const delRes1 = await request(
+      'DELETE',
+      `/api/admin/finance/partners/${encodeURIComponent(partner1.customId)}/settlements/${sid1}/proof`,
+      adminToken
+    );
+    const delRes2 = await request(
+      'DELETE',
+      `/api/admin/finance/partners/${encodeURIComponent(partner1.customId)}/settlements/${sid1}/proof`,
+      adminToken
+    );
+    const afterDelProf = await request('GET', `/api/admin/finance/partners/${encodeURIComponent(partner1.customId)}`, adminToken);
+    const afterDelSett = (afterDelProf.data?.settlements || []).find(s => s.settlementId === sid1);
+    const ledgerAfterDel = await models.FinancialLedger.find({
+      partnerId: partner1.customId,
+      settlementId: sid1,
+      entryType: 'COMMISSION_PAYMENT_UPI',
+    }).lean();
+    check(
+      '12-16 & 18. Admin deletes proof -> SCREENSHOT_DELETED, image URL & publicId cleared, idempotent repeat, Commission/COD history & ₹100 preserved',
+      delRes1.status === 200 &&
+        delRes2.status === 200 &&
+        delRes2.data?.alreadyDeleted === true &&
+        destroyCalls === 1 &&
+        afterDelSett?.proofStorageStatus === 'SCREENSHOT_DELETED' &&
+        afterDelSett?.paymentProofUrl === null &&
+        afterDelSett?.cloudinaryPublicId === null &&
+        Boolean(afterDelSett?.proofDeletedAt) &&
+        afterDelSett?.status === 'APPROVED' &&
+        ledgerAfterDel.length === 1 &&
+        (afterDelProf.data?.codHistory?.length || 0) === 1 &&
+        afterDelProf.data?.account?.outstandingCommission === 100
+    );
+  } finally {
+    cloudinaryService.cloudinary.uploader.destroy = origDestroy;
   }
 
   // 13: Rejecting a payment does not change balance
@@ -419,6 +498,35 @@ async function run() {
       profFinal.data?.account?.outstandingCommission === 120 &&
       profFinal.data?.codHistory?.[0]?.amount === 1000 &&
       profFinal.data?.earnings?.[0]?.commissionRatePercent === 20
+  );
+
+  // 20: Temporary cleanup failure does not lose permanent Cloudinary proof
+  const claim20 = await request('POST', '/api/partner/finance/settlements', partner1Token, {
+    amount: 20,
+    paymentMethod: 'GPAY',
+    utrReference: `UTRCLD20_${ts}`,
+    paymentProofUrl: tempProofUrl,
+    notes: 'Temp cleanup failure test',
+  });
+  const sid20 = claim20.data?.settlement?.settlementId;
+  const conf20 = await financeService.reviewSettlement(sid20, {
+    action: 'APPROVE',
+    adminId: admin.customId,
+    partnerId: partner1.customId,
+    proofUploader: async () => ({
+      secure_url: `https://res.cloudinary.com/test-cloud/image/upload/v1/homestepin/payment-proofs/proof_${sid20}.png`,
+      public_id: `homestepin/payment-proofs/proof_${sid20}`,
+      resource_type: 'image',
+      folder: 'homestepin/payment-proofs',
+    }),
+    proofDeleter: async () => ({ deleted: false, reason: 'cleanup_failed', error: 'Simulated EPERM temp cleanup failure' }),
+  });
+  check(
+    '20. Temporary cleanup failure preserves permanent Cloudinary proof (CLOUDINARY_STORED + tempProofCleanupStatus FAILED)',
+    conf20?.status === 'APPROVED' &&
+      conf20?.proofStorageStatus === 'CLOUDINARY_STORED' &&
+      conf20?.tempProofCleanupStatus === 'FAILED' &&
+      String(conf20?.paymentProofUrl || '').startsWith('https://res.cloudinary.com/')
   );
 
   await new Promise(resolve => server.close(resolve));

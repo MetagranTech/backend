@@ -287,6 +287,7 @@ async function uploadPaymentProof(source, options = {}) {
     public_id: result.public_id,
     asset_id: result.asset_id || null,
     folder: result.folder || 'homestepin/payment-proofs',
+    resource_type: result.resource_type || 'image',
     format: result.format || null,
     width: result.width || null,
     height: result.height || null,
@@ -313,6 +314,71 @@ async function deleteTemporaryProofFile(proofUrl) {
   }
 }
 
+/**
+ * Permanently delete a confirmed payment proof asset from Cloudinary.
+ * Enforces that publicId belongs to the dedicated homestepin/payment-proofs/ folder.
+ */
+async function deletePaymentProof(publicId, resourceType = 'image') {
+  if (!isCloudinaryConfigured()) {
+    const err = new Error('Cloudinary is not configured.');
+    err.status = 503;
+    err.code = 'CLOUDINARY_NOT_CONFIGURED';
+    throw err;
+  }
+  const cleanId = String(publicId || '').trim();
+  if (!cleanId || !cleanId.startsWith('homestepin/payment-proofs/')) {
+    const err = new Error('Invalid Cloudinary public ID for payment proof deletion.');
+    err.status = 400;
+    err.code = 'INVALID_PAYMENT_PROOF_PUBLIC_ID';
+    throw err;
+  }
+
+  initCloudinary();
+  const res = await cloudinary.uploader.destroy(cleanId, {
+    resource_type: resourceType || 'image',
+    invalidate: true,
+  });
+  const outcome = res && res.result;
+  if (outcome !== 'ok' && outcome !== 'not found') {
+    const err = new Error(`Cloudinary deletion failed with result: ${outcome || 'unknown'}`);
+    err.status = 502;
+    err.code = 'CLOUDINARY_DELETE_FAILED';
+    throw err;
+  }
+  return {
+    deleted: true,
+    cloudinaryResult: outcome,
+    alreadyAbsent: outcome === 'not found',
+  };
+}
+
+/**
+ * Upload an Admin UPI QR code image to Cloudinary folder 'homestepin/upi-qr'.
+ * Supports Buffer, data:image/... base64 URI, or https:// URL.
+ */
+async function uploadAdminUpiQr(source, options = {}) {
+  return uploadPaymentProof(source, {
+    folder: 'homestepin/upi-qr',
+    public_id: `admin_upi_qr_${Date.now()}`,
+    ...options,
+  });
+}
+
+/**
+ * Safely delete a previous Admin UPI QR code image from Cloudinary.
+ * Only deletes assets inside the dedicated homestepin/upi-qr/ folder.
+ */
+async function deleteAdminUpiQr(publicId) {
+  if (!isCloudinaryConfigured()) return { deleted: false, reason: 'not_configured' };
+  const cleanId = String(publicId || '').trim();
+  if (!cleanId || !cleanId.startsWith('homestepin/upi-qr/')) {
+    return { deleted: false, reason: 'invalid_public_id' };
+  }
+  initCloudinary();
+  const res = await cloudinary.uploader.destroy(cleanId, { resource_type: 'image', invalidate: true });
+  return { deleted: res?.result === 'ok' || res?.result === 'not found', result: res?.result };
+}
+
 module.exports = {
   cloudinary,
   isCloudinaryConfigured,
@@ -320,6 +386,9 @@ module.exports = {
   deleteServiceImage,
   replaceServiceImage,
   uploadPaymentProof,
+  deletePaymentProof,
+  uploadAdminUpiQr,
+  deleteAdminUpiQr,
   deleteTemporaryProofFile,
   resolveLocalUploadPath,
 };

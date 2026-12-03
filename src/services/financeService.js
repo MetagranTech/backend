@@ -684,8 +684,15 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
   }
 
   const utr = String(utrReference || '').trim();
-  if (!utr || utr.length < 4) {
-    const err = new Error('A valid UTR / transaction reference number is required.');
+  const proof = String(paymentProofUrl || '').trim();
+  if (!utr && !proof) {
+    const err = new Error('Provide at least one payment proof: UTR/reference number or payment screenshot.');
+    err.status = 400;
+    err.code = 'MISSING_PAYMENT_PROOF';
+    throw err;
+  }
+  if (utr && utr.length < 4) {
+    const err = new Error('If provided, UTR / transaction reference number must be at least 4 characters.');
     err.status = 400;
     throw err;
   }
@@ -714,16 +721,18 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
     throw err;
   }
 
-  const utrNormalized = utr.toUpperCase();
-  const duplicateUtr = await models.PartnerAdminSettlement.findOne({
-    utrReferenceNormalized: utrNormalized,
-    status: { $in: ['PENDING', 'APPROVED', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'] },
-  }).lean();
-  if (duplicateUtr) {
-    const err = new Error(`UTR / reference "${utr}" has already been submitted or verified.`);
-    err.status = 409;
-    err.code = 'DUPLICATE_UTR';
-    throw err;
+  const utrNormalized = utr ? utr.toUpperCase() : null;
+  if (utrNormalized) {
+    const duplicateUtr = await models.PartnerAdminSettlement.findOne({
+      utrReferenceNormalized: utrNormalized,
+      status: { $in: ['PENDING', 'APPROVED', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'] },
+    }).lean();
+    if (duplicateUtr) {
+      const err = new Error(`UTR / reference "${utr}" has already been submitted or verified.`);
+      err.status = 409;
+      err.code = 'DUPLICATE_UTR';
+      throw err;
+    }
   }
 
   // Always created as PENDING — never auto-marked as received!
@@ -738,7 +747,12 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
     utrReferenceNormalized: utrNormalized,
     destinationUpiId: activeUpi?.upiId || null,
     destinationPayeeName: activeUpi?.payeeName || null,
-    paymentProofUrl: paymentProofUrl ? String(paymentProofUrl).trim() : null,
+    paymentProofUrl: proof || null,
+    proofStorageStatus: proof
+      ? proof.includes('res.cloudinary.com')
+        ? 'CLOUDINARY_STORED'
+        : 'TEMPORARY'
+      : 'TEMPORARY',
     paymentDate: paymentDate && !Number.isNaN(Date.parse(String(paymentDate))) ? new Date(String(paymentDate)) : new Date(),
     notes: notes ? String(notes).trim() : '',
     claimType: 'PARTNER_CLAIM',
@@ -1169,14 +1183,31 @@ async function reviewSettlement(
 
     // Step 6-7: Upload screenshot to Cloudinary BEFORE confirming payment or deducting commission
     if (existingPre.paymentProofUrl && !existingPre.cloudinaryPublicId) {
-      uploadResult = await uploader(existingPre.paymentProofUrl, {
-        public_id: `proof_${existingPre.settlementId}`,
-      });
-      if (!uploadResult || !uploadResult.secure_url || !uploadResult.public_id) {
-        const err = new Error('Cloudinary upload failed to return permanent URL and public ID.');
-        err.status = 502;
-        err.code = 'CLOUDINARY_UPLOAD_FAILED';
-        throw err;
+      await models.PartnerAdminSettlement.updateOne(
+        { settlementId: sid },
+        { $set: { proofStorageStatus: 'UPLOADING', proofUploadError: null } }
+      );
+      try {
+        uploadResult = await uploader(existingPre.paymentProofUrl, {
+          public_id: `proof_${existingPre.settlementId}`,
+        });
+        if (!uploadResult || !uploadResult.secure_url || !uploadResult.public_id) {
+          const err = new Error('Cloudinary upload failed to return permanent URL and public ID.');
+          err.status = 502;
+          err.code = 'CLOUDINARY_UPLOAD_FAILED';
+          throw err;
+        }
+      } catch (uploadErr) {
+        await models.PartnerAdminSettlement.updateOne(
+          { settlementId: sid },
+          {
+            $set: {
+              proofStorageStatus: 'UPLOAD_FAILED',
+              proofUploadError: uploadErr.message || 'Cloudinary upload failed.',
+            },
+          }
+        );
+        throw uploadErr;
       }
     }
   }
@@ -1193,7 +1224,10 @@ async function reviewSettlement(
     updateSet.cloudinaryPublicId = uploadResult.public_id;
     updateSet.cloudinaryAssetId = uploadResult.asset_id || null;
     updateSet.cloudinaryFolder = uploadResult.folder || 'homestepin/payment-proofs';
+    updateSet.cloudinaryResourceType = uploadResult.resource_type || 'image';
     updateSet.cloudinaryUploadedAt = new Date();
+    updateSet.proofStorageStatus = 'CLOUDINARY_STORED';
+    updateSet.proofUploadError = null;
     updateSet.previousTempProofUrl = previousTempProofUrl;
     updateSet.tempProofCleanupStatus = previousTempProofUrl ? 'PENDING' : 'NONE';
   }
@@ -1265,7 +1299,7 @@ async function reviewSettlement(
       currency: 'INR',
       balanceBefore: beforeOutstanding,
       balanceAfter: afterOutstanding,
-      description: `Admin verified partner ${locked.paymentMethod} payment ${locked.settlementId} (UTR: ${locked.utrReference})`,
+      description: `Admin verified partner ${locked.paymentMethod} payment ${locked.settlementId}${locked.utrReference ? ` (UTR: ${locked.utrReference})` : ' (Screenshot Proof)'}`,
       actorId: String(adminId),
       actorRole: 'admin',
       metadata: {
@@ -1483,6 +1517,7 @@ function formatPublicUpiSettings(doc) {
       payeeName: '',
       paymentPhone: '',
       qrImageUrl: '',
+      qrPublicId: '',
       instructions: 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.',
       paymentDeadlineDays: 7,
       gracePeriodDays: 3,
@@ -1497,6 +1532,7 @@ function formatPublicUpiSettings(doc) {
     payeeName: doc.payeeName || '',
     paymentPhone: doc.paymentPhone || '',
     qrImageUrl: doc.qrImageUrl || '',
+    qrPublicId: doc.qrPublicId || '',
     instructions: doc.instructions || '',
     paymentDeadlineDays: doc.paymentDeadlineDays ?? 7,
     gracePeriodDays: doc.gracePeriodDays ?? 3,
@@ -1543,12 +1579,16 @@ async function updateAdminUpiSettings({
   payeeName,
   paymentPhone,
   qrImageUrl,
+  qrImageData,
+  removeQr = false,
   instructions,
   paymentDeadlineDays,
   gracePeriodDays,
   isEnabled = true,
   changeReason = '',
   adminId,
+  qrUploader,
+  qrDeleter,
 } = {}) {
   const models = getModels();
   const cleanUpi = String(upiId || '').trim();
@@ -1565,6 +1605,33 @@ async function updateAdminUpiSettings({
   }
 
   const previous = await models.AdminUpiSettings.findOne({ settingsId: 'default' }).lean();
+
+  let nextQrUrl = previous?.qrImageUrl || '';
+  let nextQrPublicId = previous?.qrPublicId || '';
+  let uploadedNewQr = false;
+
+  if (removeQr) {
+    nextQrUrl = '';
+    nextQrPublicId = '';
+  } else if (qrImageData) {
+    const uploader = qrUploader || cloudinaryService.uploadAdminUpiQr;
+    const uploadRes = await uploader(qrImageData, {
+      folder: 'homestepin/upi-qr',
+      public_id: `admin_upi_qr_${Date.now()}`,
+    });
+    if (!uploadRes || !uploadRes.secure_url || !uploadRes.public_id) {
+      const err = new Error('Failed to upload QR code image to Cloudinary.');
+      err.status = 502;
+      throw err;
+    }
+    nextQrUrl = uploadRes.secure_url;
+    nextQrPublicId = uploadRes.public_id;
+    uploadedNewQr = true;
+  } else if (qrImageUrl !== undefined) {
+    nextQrUrl = String(qrImageUrl || '').trim();
+    if (!nextQrUrl) nextQrPublicId = '';
+  }
+
   const parsedDeadline = Number(paymentDeadlineDays);
   const deadline = Number.isFinite(parsedDeadline) && parsedDeadline >= 1
     ? Math.min(90, Math.max(1, parsedDeadline))
@@ -1583,7 +1650,8 @@ async function updateAdminUpiSettings({
         upiId: cleanUpi,
         payeeName: cleanPayee,
         paymentPhone: String(paymentPhone || '').trim(),
-        qrImageUrl: String(qrImageUrl || '').trim(),
+        qrImageUrl: nextQrUrl,
+        qrPublicId: nextQrPublicId,
         instructions: String(instructions || '').trim() || 'Pay commission via GPay/UPI and submit your UTR reference for Admin verification.',
         paymentDeadlineDays: deadline,
         gracePeriodDays: grace,
@@ -1595,6 +1663,12 @@ async function updateAdminUpiSettings({
     { upsert: true, new: true, setDefaultsOnInsert: true }
   ).lean();
 
+  // Delete previous QR from Cloudinary ONLY after new QR upload & DB save succeed (or when removed)
+  if (previous?.qrPublicId && (removeQr || (uploadedNewQr && previous.qrPublicId !== nextQrPublicId))) {
+    const deleter = qrDeleter || cloudinaryService.deleteAdminUpiQr;
+    await deleter(previous.qrPublicId).catch(() => {});
+  }
+
   await models.FinancialAuditLog.create({
     auditId: genId('faud'),
     action: 'ADMIN_UPI_SETTINGS_UPDATED',
@@ -1604,12 +1678,15 @@ async function updateAdminUpiSettings({
       ? {
           upiId: previous.upiId || '',
           payeeName: previous.payeeName || '',
+          qrImageUrl: previous.qrImageUrl || '',
           isEnabled: previous.isEnabled !== false,
         }
-      : { upiId: '', payeeName: '', isEnabled: false },
+      : { upiId: '', payeeName: '', qrImageUrl: '', isEnabled: false },
     afterState: {
       upiId: updated.upiId,
       payeeName: updated.payeeName,
+      qrImageUrl: updated.qrImageUrl || '',
+      qrPublicId: updated.qrPublicId || '',
       isEnabled: updated.isEnabled !== false,
       paymentDeadlineDays: updated.paymentDeadlineDays,
       gracePeriodDays: updated.gracePeriodDays,
@@ -2305,6 +2382,123 @@ async function getSettlementComments({ settlementId, requesterId, requesterRole 
   return { settlement, comments };
 }
 
+/**
+ * Permanently delete a Cloudinary payment proof screenshot while preserving all financial records,
+ * payment status, UTR, timestamps, and commission/COD ledger entries.
+ */
+async function deleteSettlementProof(settlementId, { adminId, partnerId, proofDeleter } = {}) {
+  const models = getModels();
+  const sid = String(settlementId || '').trim();
+  if (!sid) {
+    const err = new Error('Settlement ID is required.');
+    err.status = 400;
+    throw err;
+  }
+  if (!adminId) {
+    const err = new Error('Admin ID is required.');
+    err.status = 403;
+    throw err;
+  }
+
+  const existing = await models.PartnerAdminSettlement.findOne({ settlementId: sid }).lean();
+  if (!existing) {
+    const err = new Error('Payment settlement record not found.');
+    err.status = 404;
+    throw err;
+  }
+  if (partnerId && String(existing.partnerId) !== String(partnerId)) {
+    const err = new Error('Payment proof does not belong to the selected partner.');
+    err.status = 403;
+    throw err;
+  }
+  if (existing.proofStorageStatus === 'DELETED' || existing.proofStorageStatus === 'SCREENSHOT_DELETED') {
+    return { ...existing, alreadyDeleted: true };
+  }
+  const settStatus = String(existing.status || '').toUpperCase();
+  if (!['APPROVED', 'CONFIRMED', 'REJECTED'].includes(settStatus)) {
+    const err = new Error('Cannot delete screenshot while payment claim is still pending review.');
+    err.status = 400;
+    err.code = 'CANNOT_DELETE_PENDING_PROOF';
+    throw err;
+  }
+
+  const publicId = String(existing.cloudinaryPublicId || '').trim();
+  if (!publicId || !publicId.startsWith('homestepin/payment-proofs/')) {
+    const err = new Error('No valid Cloudinary payment proof asset is stored for this record.');
+    err.status = 400;
+    err.code = 'NO_CLOUDINARY_PROOF';
+    throw err;
+  }
+
+  const deleter = proofDeleter || cloudinaryService.deletePaymentProof;
+  try {
+    await deleter(publicId, existing.cloudinaryResourceType || 'image');
+  } catch (delErr) {
+    await models.PartnerAdminSettlement.updateOne(
+      { settlementId: sid },
+      {
+        $set: {
+          proofStorageStatus: 'DELETE_FAILED',
+          proofDeleteError: delErr.message || 'Failed to delete screenshot from Cloudinary.',
+        },
+      }
+    );
+    await models.FinancialAuditLog.create({
+      auditId: genId('faud'),
+      action: 'PROOF_DELETE_FAILED',
+      actorId: String(adminId),
+      actorRole: 'admin',
+      partnerId: existing.partnerId,
+      settlementId: existing.settlementId,
+      amount: Number(existing.verifiedAmount || existing.amount || 0),
+      beforeState: { proofStorageStatus: existing.proofStorageStatus, cloudinaryPublicId: publicId },
+      afterState: { proofStorageStatus: 'DELETE_FAILED', error: delErr.message },
+    });
+    throw delErr;
+  }
+
+  const deletedAt = new Date();
+  const updated = await models.PartnerAdminSettlement.findOneAndUpdate(
+    { settlementId: sid },
+    {
+      $set: {
+        proofStorageStatus: 'SCREENSHOT_DELETED',
+        proofDeletedAt: deletedAt,
+        proofDeletedBy: String(adminId),
+        proofDeleteError: null,
+        paymentProofUrl: null,
+        cloudinaryPublicId: null,
+      },
+    },
+    { new: true }
+  ).lean();
+
+  await models.FinancialAuditLog.create({
+    auditId: genId('faud'),
+    action: 'PROOF_DELETED_BY_ADMIN',
+    actorId: String(adminId),
+    actorRole: 'admin',
+    partnerId: existing.partnerId,
+    settlementId: existing.settlementId,
+    amount: Number(existing.verifiedAmount || existing.amount || 0),
+    beforeState: {
+      proofStorageStatus: existing.proofStorageStatus || 'CLOUDINARY_STORED',
+      cloudinaryPublicId: publicId,
+      status: existing.status,
+    },
+    afterState: {
+      proofStorageStatus: 'SCREENSHOT_DELETED',
+      deletedCloudinaryPublicId: publicId,
+      proofDeletedAt: deletedAt.toISOString(),
+      proofDeletedBy: String(adminId),
+      status: existing.status,
+      financialHistoryPreserved: true,
+    },
+  });
+
+  return updated;
+}
+
 module.exports = {
   roundInr,
   toPaise,
@@ -2322,6 +2516,7 @@ module.exports = {
   getAdminFinanceOverview,
   getAdminPartnerAccount,
   reviewSettlement,
+  deleteSettlementProof,
   createAdminAdjustment,
   getAdminUpiSettings,
   getAdminUpiChangeHistory,

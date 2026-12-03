@@ -2761,7 +2761,7 @@ function formatBooking(b, role = 'customer') {
     extraQuotes: Array.isArray(b.extraQuotes) ? b.extraQuotes : [],
     timeChangeRequest: b.timeChangeRequest || null,
     paymentStatus: b.paymentStatus,
-    paymentMethod: b.paymentMethod || (b.paymentStatus && b.paymentStatus.includes('Cash') ? 'Cash on Service' : 'Pay Online'),
+    paymentMethod: b.paymentMethod || (b.paymentStatus && b.paymentStatus.includes('Cash') ? 'Cash on Services' : 'Pay Online'),
     codCollectedAt: b.codCollectedAt || null,
     codCollectedBy: b.codCollectedBy || null,
     codConfirmedAmount: typeof b.codConfirmedAmount === 'number' ? b.codConfirmedAmount : null,
@@ -9287,7 +9287,7 @@ function formatWorkerJob(b, workerIdOrUser) {
     payout: b.isGuaranteeRevisit ? '₹0 (Free Guarantee Revisit)' : `₹${Math.round((b.priceNum || 500) * 0.8)}`,
     payoutNum: b.isGuaranteeRevisit ? 0 : Math.round((b.priceNum || 500) * 0.8),
     platformCommission: b.isGuaranteeRevisit ? '₹0' : `₹${(b.priceNum || 500) - Math.round((b.priceNum || 500) * 0.8)}`,
-    paymentMethod: b.paymentMethod || (b.paymentStatus && b.paymentStatus.includes('Cash') ? 'Cash on Service' : 'Pay Online'),
+    paymentMethod: b.paymentMethod || (b.paymentStatus && b.paymentStatus.includes('Cash') ? 'Cash on Services' : 'Pay Online'),
     paymentStatus: b.paymentStatus || 'PENDING',
     codCollectedAt: b.codCollectedAt || null,
     codCollectedBy: b.codCollectedBy || null,
@@ -9298,10 +9298,13 @@ function formatWorkerJob(b, workerIdOrUser) {
     startOtp: null, // SECURITY: Never expose customer's physical presence start OTP to worker API responses
     etaMinutes: isAssigned ? b.etaMinutes : null,
     workStartedAt: isAssigned ? (b.workStartedAt || b.startedAt) : null,
+    arrivedAt: isAssigned ? (b.arrivedAt || b.enteredHomeAt || null) : null,
+    completedAt: isAssigned ? (b.completedAt || b.finishedAt || null) : null,
     quote: b.quote,
     extraQuotes: Array.isArray(b.extraQuotes) ? b.extraQuotes : [],
     timeChangeRequest: b.timeChangeRequest || null,
     journeyStartedAt: isAssigned ? b.journeyStartedAt : null,
+    createdAt: b.createdAt ? (b.createdAt.toISOString ? b.createdAt.toISOString() : String(b.createdAt)) : null,
     updatedAt: b.updatedAt || b.createdAt,
     isGuaranteeRevisit: Boolean(b.isGuaranteeRevisit),
     originalBookingId: b.originalBookingId || null,
@@ -9960,7 +9963,7 @@ app.post(
       /cash|cod/i.test(String(booking.paymentMethod)) ||
       /cash|cod/i.test(String(booking.paymentStatus || ''));
     if (!isCodBooking) {
-      return res.status(400).json({ error: 'This booking is not a Cash on Delivery booking.' });
+      return res.status(400).json({ error: 'This booking is not a Cash on Services booking.' });
     }
 
     if (
@@ -10032,7 +10035,7 @@ app.post(
           collectedAt,
           paidAt: collectedAt,
           method: 'CASH_ON_DELIVERY',
-          provider: 'Cash on Delivery',
+          provider: 'Cash on Services',
         },
         $setOnInsert: {
           customId: `PAY-COD-${bookingId.replace(/^BK-/, '')}`,
@@ -11885,6 +11888,19 @@ app.post('/api/admin/finance/partners/:partnerId/settlements/:settlementId/rejec
   }
   return { success: true, settlement };
 }));
+
+app.delete('/api/admin/finance/partners/:partnerId/settlements/:settlementId/proof', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const settlement = await financeService.deleteSettlementProof(req.params.settlementId, {
+    adminId: req.auth.sub,
+    partnerId: req.params.partnerId,
+  });
+  return {
+    success: true,
+    settlement,
+    alreadyDeleted: Boolean(settlement?.alreadyDeleted),
+    message: 'Screenshot deleted successfully – Cloudinary storage released.',
+  };
+}));
 app.get('/api/admin/finance/commission', authRequired, requireRoles('admin'), financeRoute(async () => ({
   commission: await financeService.getActiveCommissionConfig(new Date(), { bootstrap: false }),
 })));
@@ -11988,6 +12004,53 @@ app.get('/api/partner/finance/history', authRequired, requireRoles('worker', 'pa
     endDate: endDate ? String(endDate).trim() : undefined,
   });
 }));
+
+const multer = require('multer');
+const paymentProofMulter = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+});
+
+app.post(
+  '/api/partner/finance/settlements/upload-proof',
+  authRequired,
+  requireRoles('worker', 'partner'),
+  paymentProofMulter.single('screenshot'),
+  financeRoute(async req => {
+    const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+    const file = req.file;
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      const err = new Error('Payment screenshot image file is required.');
+      err.status = 400;
+      throw err;
+    }
+    const mime = String(file.mimetype || '').toLowerCase();
+    const ext =
+      mime === 'image/png'
+        ? 'png'
+        : mime === 'image/webp'
+          ? 'webp'
+          : mime === 'image/jpeg' || mime === 'image/jpg'
+            ? 'jpg'
+            : null;
+    if (!ext) {
+      const err = new Error('Unsupported image format. Please upload a JPG, PNG, or WEBP screenshot.');
+      err.status = 400;
+      throw err;
+    }
+    const uploadDir = path.join(__dirname, 'uploads', 'payment-proofs');
+    fs.mkdirSync(uploadDir, { recursive: true });
+    const safePartner = String(partnerId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const fileName = `proof_${safePartner}_${Date.now()}.${ext}`;
+    const destPath = path.join(uploadDir, fileName);
+    fs.writeFileSync(destPath, file.buffer);
+    return {
+      success: true,
+      tempProofUrl: `/uploads/payment-proofs/${fileName}`,
+      fileName,
+    };
+  })
+);
 
 app.post('/api/partner/finance/settlements', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
   const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
@@ -12192,6 +12255,8 @@ app.put('/api/admin/finance/upi-settings', authRequired, requireRoles('admin'), 
     payeeName: req.body?.payeeName,
     paymentPhone: req.body?.paymentPhone,
     qrImageUrl: req.body?.qrImageUrl,
+    qrImageData: req.body?.qrImageData,
+    removeQr: Boolean(req.body?.removeQr),
     instructions: req.body?.instructions,
     paymentDeadlineDays: req.body?.paymentDeadlineDays,
     gracePeriodDays: req.body?.gracePeriodDays,
@@ -15005,7 +15070,7 @@ app.get('/api/admin/financials', authRequired, requireRoles('admin'), async (req
     currency: 'INR',
     status: isCod(b) ? 'COD_COLLECTED' : 'PAID',
     method: b.paymentMethod || 'Online / UPI',
-    provider: isCod(b) ? 'Cash on Delivery' : 'Historical Online Payment',
+    provider: isCod(b) ? 'Cash on Services' : 'Historical Online Payment',
     collectedBy: b.codCollectedBy || b.providerId || null,
     collectedAt: b.codCollectedAt || b.finishedAt || b.updatedAt,
     createdAt: b.createdAt,
