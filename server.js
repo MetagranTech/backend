@@ -48,6 +48,8 @@ const HomeServiceRecord = require('./src/models/HomeServiceRecord');
 const ServiceGuarantee = require('./src/models/ServiceGuarantee');
 const IdempotencyKey = require('./src/models/IdempotencyKey');
 const PlatformSetting = require('./src/models/PlatformSetting');
+const SupportConversation = require('./src/models/SupportConversation');
+const SupportMessage = require('./src/models/SupportMessage');
 const ServiceArea = require('./src/models/ServiceArea');
 const OutOfAreaAttempt = require('./src/models/OutOfAreaAttempt');
 const {
@@ -12726,9 +12728,6 @@ app.post('/api/admin/workers', authRequired, requireRoles('admin'), async (req, 
     worker = await User.create({
       customId,
       username,
-      name: name.trim(),
-      email: normalizedEmail,
-      phone: normalizedPhone || `+919${Date.now().toString().slice(-9)}`,
       employeeId: normalizedEmpId,
       passwordHash,
       role: 'worker',
@@ -16191,6 +16190,572 @@ app.put('/api/admin/settings', authRequired, requireRoles('admin'), async (req, 
   );
   await logFinancialAudit('ADMIN_SETTINGS_UPDATED', 'PLATFORM_CONFIG', req.auth.sub, 'admin', 0, req.body);
   return res.json({ success: true, settings });
+});
+
+// ── 16b. Help & Support Settings & Live Support Chat ─────────────────────────
+function serializeSupportSettings(doc) {
+  return {
+    supportPhone: String(doc?.supportPhone || '+91 80 6900 4746'),
+    supportDisplayName: String(doc?.supportDisplayName || 'HomeStepIn Care'),
+    callCareEnabled: doc?.callCareEnabled !== false,
+    supportAvailability: String(doc?.supportAvailability || '24/7 Customer Support'),
+    supportUpdatedBy: doc?.supportUpdatedBy || null,
+    supportUpdatedAt: doc?.supportUpdatedAt || doc?.updatedAt || null,
+  };
+}
+
+function sanitizeChatText(raw) {
+  return String(raw || '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .trim();
+}
+
+const supportChatRateBuckets = new Map();
+function checkSupportChatRateLimit(userId) {
+  const key = String(userId);
+  const now = Date.now();
+  const windowMs = 60 * 1000;
+  const maxMsgs = 30;
+  const arr = (supportChatRateBuckets.get(key) || []).filter(ts => now - ts < windowMs);
+  if (arr.length >= maxMsgs) return false;
+  arr.push(now);
+  supportChatRateBuckets.set(key, arr);
+  return true;
+}
+
+app.get('/api/support/settings', async (_req, res) => {
+  try {
+    let settings = await PlatformSetting.findOne({ key: 'global_config' }).lean();
+    if (!settings) {
+      settings = await PlatformSetting.create({ key: 'global_config' });
+    }
+    return res.json({
+      success: true,
+      settings: serializeSupportSettings(settings),
+    });
+  } catch (err) {
+    console.error('[SupportSettings] public get error:', err);
+    return res.status(500).json({ error: 'Failed to load support settings.' });
+  }
+});
+
+app.get('/api/admin/support/settings', authRequired, requireRoles('admin'), async (_req, res) => {
+  try {
+    let settings = await PlatformSetting.findOne({ key: 'global_config' }).lean();
+    if (!settings) {
+      settings = await PlatformSetting.create({ key: 'global_config' });
+    }
+    return res.json({
+      success: true,
+      settings: serializeSupportSettings(settings),
+    });
+  } catch (err) {
+    console.error('[SupportSettings] admin get error:', err);
+    return res.status(500).json({ error: 'Failed to load admin support settings.' });
+  }
+});
+
+app.put('/api/admin/support/settings', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const callCareEnabled =
+      req.body?.callCareEnabled === undefined ? true : Boolean(req.body.callCareEnabled);
+    const supportPhone = String(req.body?.supportPhone ?? '').trim();
+    const supportDisplayName = String(req.body?.supportDisplayName ?? 'HomeStepIn Care')
+      .trim()
+      .slice(0, 80);
+    const supportAvailability = String(req.body?.supportAvailability ?? '')
+      .trim()
+      .slice(0, 120);
+
+    const digitsOnly = supportPhone.replace(/\D/g, '');
+    if (callCareEnabled && (digitsOnly.length < 7 || digitsOnly.length > 15)) {
+      return res.status(400).json({
+        error: 'Please enter a valid support phone number (7 to 15 digits) when Call Care is enabled.',
+      });
+    }
+    if (supportPhone && (digitsOnly.length < 7 || digitsOnly.length > 15 || !/^[+\d\s().-]+$/.test(supportPhone))) {
+      return res.status(400).json({
+        error: 'Support phone number contains invalid characters.',
+      });
+    }
+
+    const updated = await PlatformSetting.findOneAndUpdate(
+      { key: 'global_config' },
+      {
+        $set: {
+          supportPhone: supportPhone || '',
+          supportDisplayName: supportDisplayName || 'HomeStepIn Care',
+          callCareEnabled,
+          supportAvailability,
+          supportUpdatedBy: String(req.auth.sub),
+          supportUpdatedAt: new Date(),
+        },
+      },
+      { new: true, upsert: true }
+    ).lean();
+
+    const serialized = serializeSupportSettings(updated);
+    await logFinancialAudit(
+      'ADMIN_SUPPORT_SETTINGS_UPDATED',
+      'SUPPORT_SETTINGS',
+      req.auth.sub,
+      'admin',
+      0,
+      serialized
+    );
+    broadcastToCustomers({ type: 'SUPPORT_SETTINGS_UPDATED', settings: serialized });
+    broadcastToAdmins({ type: 'SUPPORT_SETTINGS_UPDATED', settings: serialized });
+    return res.json({ success: true, settings: serialized });
+  } catch (err) {
+    console.error('[SupportSettings] update error:', err);
+    return res.status(500).json({ error: 'Failed to update support settings.' });
+  }
+});
+
+async function getOrCreateCustomerSupportConversation(customerId) {
+  const cid = String(customerId);
+  let conv = await SupportConversation.findOne({ customerId: cid }).lean();
+  if (conv) return conv;
+
+  const user = await User.findById(cid).select('name phone email customId').lean().catch(() => null);
+  const conversationId = `supconv_${cid}`;
+  try {
+    conv = await SupportConversation.create({
+      conversationId,
+      customerId: cid,
+      customerName: user?.name || 'Customer',
+      customerPhone: user?.phone || '',
+      customerEmail: user?.email || '',
+      status: 'OPEN',
+    });
+    return conv.toObject ? conv.toObject() : conv;
+  } catch (err) {
+    if (err && err.code === 11000) {
+      return await SupportConversation.findOne({ customerId: cid }).lean();
+    }
+    throw err;
+  }
+}
+
+app.get('/api/customer/support-chat/conversation', authRequired, requireRoles('customer'), async (req, res) => {
+  try {
+    const conversation = await getOrCreateCustomerSupportConversation(req.auth.sub);
+    return res.json({ success: true, conversation });
+  } catch (err) {
+    console.error('[SupportChat] customer get conversation error:', err);
+    return res.status(500).json({ error: 'Failed to load support conversation.' });
+  }
+});
+
+app.get('/api/customer/support-chat/messages', authRequired, requireRoles('customer'), async (req, res) => {
+  try {
+    const conversation = await getOrCreateCustomerSupportConversation(req.auth.sub);
+    const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
+
+    const filter = { conversationId: conversation.conversationId, customerId: String(req.auth.sub) };
+    const total = await SupportMessage.countDocuments(filter);
+    const totalPages = Math.max(1, Math.ceil(total / limitNum));
+    const skipFromNewest = (pageNum - 1) * limitNum;
+    const rawMsgs = await SupportMessage.find(filter)
+      .sort({ createdAt: -1, _id: -1 })
+      .skip(skipFromNewest)
+      .limit(limitNum)
+      .lean();
+    const messages = rawMsgs.reverse();
+
+    return res.json({
+      success: true,
+      conversation,
+      messages,
+      pagination: { page: pageNum, limit: limitNum, total, totalPages },
+    });
+  } catch (err) {
+    console.error('[SupportChat] customer get messages error:', err);
+    return res.status(500).json({ error: 'Failed to load chat messages.' });
+  }
+});
+
+app.post('/api/customer/support-chat/messages', authRequired, requireRoles('customer'), async (req, res) => {
+  try {
+    const customerId = String(req.auth.sub);
+    if (!checkSupportChatRateLimit(customerId)) {
+      return res.status(429).json({ error: 'Too many messages sent. Please wait a moment.' });
+    }
+    const text = sanitizeChatText(req.body?.text);
+    if (!text) {
+      return res.status(400).json({ error: 'Message text cannot be empty.' });
+    }
+    if (text.length > 2000) {
+      return res.status(400).json({ error: 'Message cannot exceed 2000 characters.' });
+    }
+    const clientMessageId = req.body?.clientMessageId ? String(req.body.clientMessageId).trim().slice(0, 120) : null;
+    const conversation = await getOrCreateCustomerSupportConversation(customerId);
+
+    if (clientMessageId) {
+      const existing = await SupportMessage.findOne({
+        conversationId: conversation.conversationId,
+        clientMessageId,
+      }).lean();
+      if (existing) {
+        return res.json({ success: true, message: existing, conversation, deduplicated: true });
+      }
+    }
+
+    const user = await User.findById(customerId).select('name phone email').lean().catch(() => null);
+    const now = new Date();
+    const messageId = `supmsg_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const createdMsg = await SupportMessage.create({
+      messageId,
+      conversationId: conversation.conversationId,
+      customerId,
+      senderId: customerId,
+      senderRole: 'customer',
+      senderName: user?.name || conversation.customerName || 'Customer',
+      text,
+      clientMessageId,
+      readByCustomer: true,
+      readByCustomerAt: now,
+      readByAdmin: false,
+    });
+    const messageObj = createdMsg.toObject ? createdMsg.toObject() : createdMsg;
+
+    const updatedConv = await SupportConversation.findOneAndUpdate(
+      { conversationId: conversation.conversationId },
+      {
+        $set: {
+          customerName: user?.name || conversation.customerName || 'Customer',
+          customerPhone: user?.phone || conversation.customerPhone || '',
+          customerEmail: user?.email || conversation.customerEmail || '',
+          lastMessageText: text.slice(0, 200),
+          lastMessageSenderRole: 'customer',
+          lastMessageAt: now,
+          status: 'OPEN',
+        },
+        $inc: { unreadByAdmin: 1 },
+      },
+      { new: true }
+    ).lean();
+
+    const wsPayload = {
+      type: 'SUPPORT_CHAT_MESSAGE',
+      conversation: updatedConv,
+      message: messageObj,
+    };
+    broadcastToAdmins(wsPayload);
+    broadcastToRoom(`user_${customerId}`, wsPayload);
+
+    // Notify Admin team through existing Notification pipeline
+    try {
+      const admins = await User.find({ role: 'admin', status: { $ne: 'deleted' } }).select('_id').lean();
+      for (const adm of admins) {
+        await createAndDispatchNotification({
+          recipientId: String(adm._id),
+          eventId: `supchat_adm_${messageId}_${adm._id}`,
+          type: 'SUPPORT_CHAT_MESSAGE',
+          title: `New Support Message from ${updatedConv.customerName || 'Customer'}`,
+          body: text.slice(0, 140),
+          deepLink: `homestepin://admin/live-chat/${conversation.conversationId}`,
+          priority: 'IMPORTANT',
+          metadata: {
+            conversationId: conversation.conversationId,
+            customerId,
+            messageId,
+          },
+        });
+      }
+    } catch (notifErr) {
+      console.warn('[SupportChat] admin notification error:', notifErr.message);
+    }
+
+    return res.status(201).json({ success: true, message: messageObj, conversation: updatedConv });
+  } catch (err) {
+    console.error('[SupportChat] customer send error:', err);
+    return res.status(500).json({ error: 'Failed to send message.' });
+  }
+});
+
+app.get('/api/customer/support-chat/unread', authRequired, requireRoles('customer'), async (req, res) => {
+  try {
+    const conv = await SupportConversation.findOne({ customerId: String(req.auth.sub) }).lean();
+    return res.json({ success: true, unreadCount: Number(conv?.unreadByCustomer || 0) });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to fetch unread count.' });
+  }
+});
+
+app.post('/api/customer/support-chat/read', authRequired, requireRoles('customer'), async (req, res) => {
+  try {
+    const customerId = String(req.auth.sub);
+    const conv = await SupportConversation.findOne({ customerId }).lean();
+    if (!conv) return res.json({ success: true });
+    const now = new Date();
+    await SupportMessage.updateMany(
+      { conversationId: conv.conversationId, senderRole: 'admin', readByCustomer: false },
+      { $set: { readByCustomer: true, readByCustomerAt: now } }
+    );
+    const updated = await SupportConversation.findOneAndUpdate(
+      { conversationId: conv.conversationId },
+      { $set: { unreadByCustomer: 0 } },
+      { new: true }
+    ).lean();
+    broadcastToAdmins({ type: 'SUPPORT_CHAT_READ', conversationId: conv.conversationId, readBy: 'customer' });
+    return res.json({ success: true, conversation: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to mark messages as read.' });
+  }
+});
+
+app.get('/api/admin/support-chat/conversations', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const search = String(req.query.search || '').trim();
+    const filterMode = String(req.query.filter || 'all').toLowerCase();
+    const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
+
+    const query = {};
+    if (filterMode === 'unread') {
+      query.unreadByAdmin = { $gt: 0 };
+    }
+    if (search) {
+      const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      query.$or = [
+        { customerName: regex },
+        { customerId: regex },
+        { customerPhone: regex },
+        { lastMessageText: regex },
+      ];
+    }
+
+    const [conversations, total, unreadAgg] = await Promise.all([
+      SupportConversation.find(query)
+        .sort({ lastMessageAt: -1, updatedAt: -1 })
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum)
+        .lean(),
+      SupportConversation.countDocuments(query),
+      SupportConversation.aggregate([{ $group: { _id: null, totalUnread: { $sum: '$unreadByAdmin' } } }]),
+    ]);
+
+    return res.json({
+      success: true,
+      conversations,
+      totalUnread: Number(unreadAgg[0]?.totalUnread || 0),
+      pagination: { page: pageNum, limit: limitNum, total, totalPages: Math.max(1, Math.ceil(total / limitNum)) },
+    });
+  } catch (err) {
+    console.error('[SupportChat] admin list error:', err);
+    return res.status(500).json({ error: 'Failed to load support conversations.' });
+  }
+});
+
+app.get('/api/admin/support-chat/conversations/:conversationId/messages', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const conv = await SupportConversation.findOne({ conversationId: req.params.conversationId }).lean();
+    if (!conv) {
+      return res.status(404).json({ error: 'Conversation not found.' });
+    }
+    const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '100'), 10) || 100));
+
+    const filter = { conversationId: conv.conversationId };
+    const total = await SupportMessage.countDocuments(filter);
+    const totalPages = Math.max(1, Math.ceil(total / limitNum));
+    const rawMsgs = await SupportMessage.find(filter)
+      .sort({ createdAt: -1, _id: -1 })
+      .skip((pageNum - 1) * limitNum)
+      .limit(limitNum)
+      .lean();
+    const messages = rawMsgs.reverse();
+
+    const customerProfile = await User.findById(conv.customerId)
+      .select('name phone email customId status createdAt')
+      .lean()
+      .catch(() => null);
+
+    return res.json({
+      success: true,
+      conversation: conv,
+      customerProfile,
+      messages,
+      pagination: { page: pageNum, limit: limitNum, total, totalPages },
+    });
+  } catch (err) {
+    console.error('[SupportChat] admin get messages error:', err);
+    return res.status(500).json({ error: 'Failed to load conversation messages.' });
+  }
+});
+
+app.post('/api/admin/support-chat/conversations/:conversationId/messages', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const adminId = String(req.auth.sub);
+    const text = sanitizeChatText(req.body?.text);
+    if (!text) {
+      return res.status(400).json({ error: 'Reply message text cannot be empty.' });
+    }
+    if (text.length > 2000) {
+      return res.status(400).json({ error: 'Message cannot exceed 2000 characters.' });
+    }
+    const conv = await SupportConversation.findOne({ conversationId: req.params.conversationId }).lean();
+    if (!conv) {
+      return res.status(404).json({ error: 'Conversation not found.' });
+    }
+
+    const clientMessageId = req.body?.clientMessageId ? String(req.body.clientMessageId).trim().slice(0, 120) : null;
+    if (clientMessageId) {
+      const existing = await SupportMessage.findOne({ conversationId: conv.conversationId, clientMessageId }).lean();
+      if (existing) {
+        return res.json({ success: true, message: existing, conversation: conv, deduplicated: true });
+      }
+    }
+
+    const adminUser = await User.findById(adminId).select('name').lean().catch(() => null);
+    const now = new Date();
+    const messageId = `supmsg_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const createdMsg = await SupportMessage.create({
+      messageId,
+      conversationId: conv.conversationId,
+      customerId: conv.customerId,
+      senderId: adminId,
+      senderRole: 'admin',
+      senderName: adminUser?.name || 'HomeStepIn Support',
+      text,
+      clientMessageId,
+      readByAdmin: true,
+      readByAdminAt: now,
+      readByCustomer: false,
+    });
+    const messageObj = createdMsg.toObject ? createdMsg.toObject() : createdMsg;
+
+    const updatedConv = await SupportConversation.findOneAndUpdate(
+      { conversationId: conv.conversationId },
+      {
+        $set: {
+          lastMessageText: text.slice(0, 200),
+          lastMessageSenderRole: 'admin',
+          lastMessageAt: now,
+          unreadByAdmin: 0,
+        },
+        $inc: { unreadByCustomer: 1 },
+      },
+      { new: true }
+    ).lean();
+
+    const wsPayload = {
+      type: 'SUPPORT_CHAT_MESSAGE',
+      conversation: updatedConv,
+      message: messageObj,
+    };
+    broadcastToRoom(`user_${conv.customerId}`, wsPayload);
+    broadcastToAdmins(wsPayload);
+
+    // Dispatch FCM push notification for offline/background customer (idempotent via eventId)
+    try {
+      await createAndDispatchNotification({
+        recipientId: conv.customerId,
+        eventId: `supchat_cust_${messageId}`,
+        type: 'SUPPORT_CHAT_REPLY',
+        title: 'HomeStepIn Support Reply',
+        body: text.slice(0, 140),
+        deepLink: 'homestepin://support/chat',
+        priority: 'IMPORTANT',
+        metadata: {
+          conversationId: conv.conversationId,
+          messageId,
+        },
+      });
+    } catch (pushErr) {
+      console.warn('[SupportChat] customer push error:', pushErr.message);
+    }
+
+    return res.status(201).json({ success: true, message: messageObj, conversation: updatedConv });
+  } catch (err) {
+    console.error('[SupportChat] admin reply error:', err);
+    return res.status(500).json({ error: 'Failed to send reply.' });
+  }
+});
+
+app.post('/api/admin/support-chat/conversations/:conversationId/read', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const conv = await SupportConversation.findOne({ conversationId: req.params.conversationId }).lean();
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+    const now = new Date();
+    await SupportMessage.updateMany(
+      { conversationId: conv.conversationId, senderRole: 'customer', readByAdmin: false },
+      { $set: { readByAdmin: true, readByAdminAt: now } }
+    );
+    const updated = await SupportConversation.findOneAndUpdate(
+      { conversationId: conv.conversationId },
+      { $set: { unreadByAdmin: 0 } },
+      { new: true }
+    ).lean();
+    broadcastToRoom(`user_${conv.customerId}`, { type: 'SUPPORT_CHAT_READ', conversationId: conv.conversationId, readBy: 'admin' });
+    broadcastToAdmins({ type: 'SUPPORT_CHAT_READ', conversationId: conv.conversationId, readBy: 'admin' });
+    return res.json({ success: true, conversation: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to mark conversation as read.' });
+  }
+});
+
+app.post('/api/admin/support-chat/conversations/:conversationId/keep', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const updated = await SupportConversation.findOneAndUpdate(
+      { conversationId: req.params.conversationId },
+      { $set: { status: 'KEPT', keptByAdminId: String(req.auth.sub), keptAt: new Date() } },
+      { new: true }
+    ).lean();
+    if (!updated) return res.status(404).json({ error: 'Conversation not found.' });
+    broadcastToAdmins({ type: 'SUPPORT_CHAT_UPDATED', conversation: updated });
+    return res.json({ success: true, conversation: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to keep conversation.' });
+  }
+});
+
+app.delete('/api/admin/support-chat/conversations/:conversationId', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    if (req.body?.confirmDelete !== true) {
+      return res.status(400).json({ error: 'Explicit confirmation (confirmDelete: true) is required to permanently delete chat history.' });
+    }
+    const conv = await SupportConversation.findOne({ conversationId: req.params.conversationId }).lean();
+    if (!conv) {
+      return res.status(404).json({ error: 'Conversation not found.' });
+    }
+    const msgDel = await SupportMessage.deleteMany({ conversationId: conv.conversationId });
+    await SupportConversation.deleteOne({ conversationId: conv.conversationId });
+
+    // Record Admin audit event WITHOUT retaining deleted message contents
+    await logFinancialAudit(
+      'ADMIN_SUPPORT_CHAT_DELETED',
+      'SUPPORT_CONVERSATION',
+      req.auth.sub,
+      'admin',
+      0,
+      {
+        conversationId: conv.conversationId,
+        customerId: conv.customerId,
+        deletedMessageCount: msgDel.deletedCount || 0,
+      }
+    );
+
+    const delPayload = {
+      type: 'SUPPORT_CHAT_DELETED',
+      conversationId: conv.conversationId,
+      customerId: conv.customerId,
+    };
+    broadcastToRoom(`user_${conv.customerId}`, delPayload);
+    broadcastToAdmins(delPayload);
+
+    return res.json({
+      success: true,
+      deletedMessages: msgDel.deletedCount || 0,
+      conversationId: conv.conversationId,
+    });
+  } catch (err) {
+    console.error('[SupportChat] delete error:', err);
+    return res.status(500).json({ error: 'Failed to delete chat history.' });
+  }
 });
 
 // ── 17. Admin Service Area & Geographic Boundary Management ────────────────
