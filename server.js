@@ -16204,10 +16204,13 @@ app.put('/api/admin/settings', authRequired, requireRoles('admin'), async (req, 
 
 // ── 16b. Help & Support Settings & Live Support Chat (Second DB: homestepin_finance) ──
 let loggedSupportStorageDb = false;
-function getSupportFinanceModels() {
-  const { getFinanceConnection } = require('./src/financeDb');
+async function getSupportFinanceModels() {
+  const { connectFinanceDb, getFinanceConnection } = require('./src/financeDb');
   const { getFinanceModels } = require('./src/models/financeModels');
-  const conn = getFinanceConnection();
+  let conn = getFinanceConnection();
+  if (!conn || conn.readyState !== 1) {
+    conn = await connectFinanceDb();
+  }
   const dbName = conn?.db?.databaseName || conn?.name || 'unknown';
   if (!loggedSupportStorageDb) {
     loggedSupportStorageDb = true;
@@ -16218,13 +16221,23 @@ function getSupportFinanceModels() {
 }
 
 function serializeSupportSettings(doc) {
+  if (!doc) {
+    return {
+      supportPhone: '',
+      supportDisplayName: 'HomeStepIn Care',
+      callCareEnabled: false,
+      supportAvailability: '',
+      supportUpdatedBy: null,
+      supportUpdatedAt: null,
+    };
+  }
   return {
-    supportPhone: String(doc?.supportPhone || '+91 80 6900 4746'),
-    supportDisplayName: String(doc?.supportDisplayName || 'HomeStepIn Care'),
-    callCareEnabled: doc?.callCareEnabled !== false,
-    supportAvailability: String(doc?.supportAvailability || '24/7 Customer Support'),
-    supportUpdatedBy: doc?.supportUpdatedBy || null,
-    supportUpdatedAt: doc?.supportUpdatedAt || doc?.updatedAt || null,
+    supportPhone: String(doc.supportPhone || ''),
+    supportDisplayName: String(doc.supportDisplayName || 'HomeStepIn Care'),
+    callCareEnabled: doc.callCareEnabled === true,
+    supportAvailability: String(doc.supportAvailability || ''),
+    supportUpdatedBy: doc.supportUpdatedBy || null,
+    supportUpdatedAt: doc.supportUpdatedAt || doc.updatedAt || null,
   };
 }
 
@@ -16249,11 +16262,8 @@ function checkSupportChatRateLimit(userId) {
 
 app.get('/api/support/settings', async (_req, res) => {
   try {
-    const { SupportSetting } = getSupportFinanceModels();
-    let settings = await SupportSetting.findOne({ key: 'support_config' }).lean();
-    if (!settings) {
-      settings = await SupportSetting.create({ key: 'support_config' });
-    }
+    const { SupportSetting } = await getSupportFinanceModels();
+    const settings = await SupportSetting.findOne({ key: 'support_config' }).lean();
     return res.json({
       success: true,
       settings: serializeSupportSettings(settings),
@@ -16266,11 +16276,8 @@ app.get('/api/support/settings', async (_req, res) => {
 
 app.get('/api/admin/support/settings', authRequired, requireRoles('admin'), async (_req, res) => {
   try {
-    const { SupportSetting } = getSupportFinanceModels();
-    let settings = await SupportSetting.findOne({ key: 'support_config' }).lean();
-    if (!settings) {
-      settings = await SupportSetting.create({ key: 'support_config' });
-    }
+    const { SupportSetting } = await getSupportFinanceModels();
+    const settings = await SupportSetting.findOne({ key: 'support_config' }).lean();
     return res.json({
       success: true,
       settings: serializeSupportSettings(settings),
@@ -16305,7 +16312,7 @@ app.put('/api/admin/support/settings', authRequired, requireRoles('admin'), asyn
       });
     }
 
-    const { SupportSetting } = getSupportFinanceModels();
+    const { SupportSetting } = await getSupportFinanceModels();
     const updated = await SupportSetting.findOneAndUpdate(
       { key: 'support_config' },
       {
@@ -16340,7 +16347,7 @@ app.put('/api/admin/support/settings', authRequired, requireRoles('admin'), asyn
 });
 
 async function getOrCreateCustomerSupportConversation(customerId) {
-  const { SupportConversation } = getSupportFinanceModels();
+  const { SupportConversation } = await getSupportFinanceModels();
   const cid = String(customerId);
   let conv = await SupportConversation.findOne({ customerId: cid }).lean();
   if (conv) return conv;
@@ -16377,7 +16384,7 @@ app.get('/api/customer/support-chat/conversation', authRequired, requireRoles('c
 
 app.get('/api/customer/support-chat/messages', authRequired, requireRoles('customer'), async (req, res) => {
   try {
-    const { SupportMessage } = getSupportFinanceModels();
+    const { SupportMessage } = await getSupportFinanceModels();
     const conversation = await getOrCreateCustomerSupportConversation(req.auth.sub);
     const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
@@ -16425,7 +16432,7 @@ app.get('/api/customer/support-chat/messages', authRequired, requireRoles('custo
 
 app.post('/api/customer/support-chat/messages', authRequired, requireRoles('customer'), async (req, res) => {
   try {
-    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
+    const { SupportConversation, SupportMessage } = await getSupportFinanceModels();
     const customerId = String(req.auth.sub);
     if (!checkSupportChatRateLimit(customerId)) {
       return res.status(429).json({ error: 'Too many messages sent. Please wait a moment.' });
@@ -16525,7 +16532,7 @@ app.post('/api/customer/support-chat/messages', authRequired, requireRoles('cust
 
 app.get('/api/customer/support-chat/unread', authRequired, requireRoles('customer'), async (req, res) => {
   try {
-    const { SupportConversation } = getSupportFinanceModels();
+    const { SupportConversation } = await getSupportFinanceModels();
     const conv = await SupportConversation.findOne({ customerId: String(req.auth.sub) }).lean();
     return res.json({ success: true, unreadCount: Number(conv?.unreadByCustomer || 0) });
   } catch (err) {
@@ -16535,7 +16542,7 @@ app.get('/api/customer/support-chat/unread', authRequired, requireRoles('custome
 
 app.post('/api/customer/support-chat/read', authRequired, requireRoles('customer'), async (req, res) => {
   try {
-    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
+    const { SupportConversation, SupportMessage } = await getSupportFinanceModels();
     const customerId = String(req.auth.sub);
     const conv = await SupportConversation.findOne({ customerId }).lean();
     if (!conv) return res.json({ success: true });
@@ -16558,7 +16565,7 @@ app.post('/api/customer/support-chat/read', authRequired, requireRoles('customer
 
 app.get('/api/admin/support-chat/conversations', authRequired, requireRoles('admin'), async (req, res) => {
   try {
-    const { SupportConversation } = getSupportFinanceModels();
+    const { SupportConversation } = await getSupportFinanceModels();
     const search = String(req.query.search || '').trim();
     const filterMode = String(req.query.filter || 'all').toLowerCase();
     const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
@@ -16603,7 +16610,7 @@ app.get('/api/admin/support-chat/conversations', authRequired, requireRoles('adm
 
 app.get('/api/admin/support-chat/conversations/:conversationId/messages', authRequired, requireRoles('admin'), async (req, res) => {
   try {
-    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
+    const { SupportConversation, SupportMessage } = await getSupportFinanceModels();
     const conv = await SupportConversation.findOne({ conversationId: req.params.conversationId }).lean();
     if (!conv) {
       return res.status(404).json({ error: 'Conversation not found.' });
@@ -16657,7 +16664,7 @@ app.get('/api/admin/support-chat/conversations/:conversationId/messages', authRe
 
 app.post('/api/admin/support-chat/conversations/:conversationId/messages', authRequired, requireRoles('admin'), async (req, res) => {
   try {
-    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
+    const { SupportConversation, SupportMessage } = await getSupportFinanceModels();
     const adminId = String(req.auth.sub);
     const text = sanitizeChatText(req.body?.text);
     if (!text) {
@@ -16747,7 +16754,7 @@ app.post('/api/admin/support-chat/conversations/:conversationId/messages', authR
 
 app.post('/api/admin/support-chat/conversations/:conversationId/read', authRequired, requireRoles('admin'), async (req, res) => {
   try {
-    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
+    const { SupportConversation, SupportMessage } = await getSupportFinanceModels();
     const conv = await SupportConversation.findOne({ conversationId: req.params.conversationId }).lean();
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
     const now = new Date();
@@ -16770,7 +16777,7 @@ app.post('/api/admin/support-chat/conversations/:conversationId/read', authRequi
 
 app.post('/api/admin/support-chat/conversations/:conversationId/keep', authRequired, requireRoles('admin'), async (req, res) => {
   try {
-    const { SupportConversation } = getSupportFinanceModels();
+    const { SupportConversation } = await getSupportFinanceModels();
     const updated = await SupportConversation.findOneAndUpdate(
       { conversationId: req.params.conversationId },
       { $set: { status: 'KEPT', keptByAdminId: String(req.auth.sub), keptAt: new Date() } },
@@ -16786,7 +16793,7 @@ app.post('/api/admin/support-chat/conversations/:conversationId/keep', authRequi
 
 app.delete('/api/admin/support-chat/conversations/:conversationId', authRequired, requireRoles('admin'), async (req, res) => {
   try {
-    const { SupportConversation, SupportMessage } = getSupportFinanceModels();
+    const { SupportConversation, SupportMessage } = await getSupportFinanceModels();
     if (req.body?.confirmDelete !== true) {
       return res.status(400).json({ error: 'Explicit confirmation (confirmDelete: true) is required to permanently delete chat history.' });
     }
@@ -17106,6 +17113,9 @@ async function startServer() {
     assertProductionSafety();
     console.log('[HomeStepIn Backend] Initializing database connection...');
     await connectDb();
+    await connectFinanceDb().catch(err =>
+      console.warn('[HomeStepIn Backend] Finance/Support DB pre-warm warning:', err.message)
+    );
     await User.init().catch(err => console.warn('[User Index Init Warning]:', err.message));
     await bootstrapDefaultTrichyArea().catch(err => console.warn('[ServiceArea Bootstrap Warning]:', err.message));
     await User.updateMany(

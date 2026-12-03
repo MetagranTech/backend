@@ -79,13 +79,25 @@ function makeToken(user) {
 
 async function run() {
   await connectDb();
-  await connectFinanceDb();
 
   server = http.createServer(app);
   setupWebSocketServer(server);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   baseUrl = `http://127.0.0.1:${port}`;
+
+  // Test 0: Cold-start GET /api/support/settings BEFORE connectFinanceDb() is explicitly called
+  // and when no support_config document exists yet
+  const coldMissingRes = await request('GET', '/api/support/settings');
+  check(
+    'Cold-start GET /api/support/settings auto-connects finance DB and returns safe disabled defaults when missing',
+    coldMissingRes.status === 200 &&
+      coldMissingRes.json.settings?.callCareEnabled === false &&
+      coldMissingRes.json.settings?.supportPhone === '',
+    `status=${coldMissingRes.status} body=${JSON.stringify(coldMissingRes.json)}`
+  );
+
+  await connectFinanceDb();
 
   const suffix = Date.now();
   let adminUser;
