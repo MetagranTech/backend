@@ -93,6 +93,7 @@ async function run() {
     passwordHash: hash,
     role: 'worker',
     status: 'active',
+    kycStatus: 'approved',
     emailVerified: true,
   });
   const partnerB = await User.create({
@@ -103,6 +104,7 @@ async function run() {
     passwordHash: hash,
     role: 'worker',
     status: 'active',
+    kycStatus: 'approved',
     emailVerified: true,
   });
 
@@ -509,6 +511,7 @@ async function run() {
     passwordHash: hash,
     role: 'Partner',
     status: 'active',
+    kycStatus: 'approved',
     emailVerified: true,
   });
   const [listAll, listDue, listPaid, searchPhone] = await Promise.all([

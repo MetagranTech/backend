@@ -1,6 +1,23 @@
 const WarrantyConfig = require('../models/WarrantyConfig');
+const Booking = require('../models/Booking');
+const ServiceGuarantee = require('../models/ServiceGuarantee');
+const HomeServiceRecord = require('../models/HomeServiceRecord');
 
 const GLOBAL_KEY = 'GLOBAL_WARRANTY';
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function computeGuaranteeExpiry(startAt, periodDays) {
+  const start = new Date(startAt || Date.now());
+  const days = Math.max(0, Math.round(Number(periodDays) || 0));
+  return new Date(start.getTime() + days * MS_PER_DAY);
+}
+
+function isWithinGuaranteePeriod(expiresAt, now = new Date()) {
+  if (!expiresAt) return false;
+  const expMs = new Date(expiresAt).getTime();
+  const nowMs = new Date(now).getTime();
+  return Number.isFinite(expMs) && Number.isFinite(nowMs) && nowMs <= expMs;
+}
 
 async function getOrCreateWarrantyConfig() {
   let doc = await WarrantyConfig.findOne({ configKey: GLOBAL_KEY }).lean();
@@ -24,29 +41,21 @@ async function getOrCreateWarrantyConfig() {
 }
 
 /**
- * Resolves the applicable warranty policy for a booking without mutating historical records.
- * Applies configured overrides only when bookingReferenceDate >= config.effectiveFrom.
+ * Resolves the applicable warranty policy for a new booking at creation time.
+ * Service-specific overrides take precedence over category overrides and global default.
+ * Never mutates or recalculates historical bookings.
  */
-async function resolveApplicableWarrantyPolicy(serviceName = '', categoryName = '', bookingReferenceDate = new Date()) {
+async function resolveApplicableWarrantyPolicy(serviceName = '', categoryName = '') {
   const cfg = await getOrCreateWarrantyConfig();
-  const refTime = new Date(bookingReferenceDate || Date.now()).getTime();
-  const effectiveTime = cfg.effectiveFrom ? new Date(cfg.effectiveFrom).getTime() : 0;
-
-  // If booking predates the current policy's effectiveFrom, preserve standard baseline
-  if (Number.isFinite(refTime) && Number.isFinite(effectiveTime) && refTime < effectiveTime) {
-    return {
-      enabled: true,
-      warrantyDays: cfg.defaultWarrantyDays,
-      source: 'pre-effective-baseline',
-      effectiveFrom: cfg.effectiveFrom,
-    };
-  }
+  const policyVersion = Number(cfg.policyVersion || 1);
 
   if (!cfg.enabled) {
     return {
       enabled: false,
       warrantyDays: 0,
       source: 'global-disabled',
+      guaranteeSource: 'GLOBAL',
+      policyVersion,
       effectiveFrom: cfg.effectiveFrom,
     };
   }
@@ -59,10 +68,13 @@ async function resolveApplicableWarrantyPolicy(serviceName = '', categoryName = 
       o => o && o.service && String(o.service).trim().toLowerCase() === sNorm
     );
     if (svcMatch) {
+      const days = svcMatch.enabled === false ? 0 : Math.max(0, Math.round(Number(svcMatch.warrantyDays) || 0));
       return {
-        enabled: svcMatch.enabled !== false && Number(svcMatch.warrantyDays) > 0,
-        warrantyDays: svcMatch.enabled === false ? 0 : Math.max(0, Math.round(Number(svcMatch.warrantyDays) || 0)),
+        enabled: svcMatch.enabled !== false && days > 0,
+        warrantyDays: days,
         source: 'service-override',
+        guaranteeSource: 'SERVICE',
+        policyVersion,
         effectiveFrom: cfg.effectiveFrom,
       };
     }
@@ -73,10 +85,13 @@ async function resolveApplicableWarrantyPolicy(serviceName = '', categoryName = 
       o => o && o.category && String(o.category).trim().toLowerCase() === cNorm
     );
     if (catMatch) {
+      const days = catMatch.enabled === false ? 0 : Math.max(0, Math.round(Number(catMatch.warrantyDays) || 0));
       return {
-        enabled: catMatch.enabled !== false && Number(catMatch.warrantyDays) > 0,
-        warrantyDays: catMatch.enabled === false ? 0 : Math.max(0, Math.round(Number(catMatch.warrantyDays) || 0)),
+        enabled: catMatch.enabled !== false && days > 0,
+        warrantyDays: days,
         source: 'category-override',
+        guaranteeSource: 'CATEGORY',
+        policyVersion,
         effectiveFrom: cfg.effectiveFrom,
       };
     }
@@ -87,6 +102,8 @@ async function resolveApplicableWarrantyPolicy(serviceName = '', categoryName = 
     enabled: cfg.enabled && days > 0,
     warrantyDays: days,
     source: 'global-default',
+    guaranteeSource: 'GLOBAL',
+    policyVersion,
     effectiveFrom: cfg.effectiveFrom,
   };
 }
@@ -154,6 +171,8 @@ async function updateWarrantyConfig({
     throw err;
   }
 
+  const nextVersion = Number(existing.policyVersion || 1) + 1;
+
   const auditEntry = {
     changedAt: new Date(),
     changedBy: String(adminId || 'admin'),
@@ -162,8 +181,13 @@ async function updateWarrantyConfig({
     newEnabled: nextEnabled,
     previousDefaultDays: Number(existing.defaultWarrantyDays),
     newDefaultDays: parsedDays,
+    previousServiceOverrides: existing.serviceOverrides || [],
+    newServiceOverrides: cleanServiceOverrides,
+    previousCategoryOverrides: existing.categoryOverrides || [],
+    newCategoryOverrides: cleanCategoryOverrides,
     categoryOverridesCount: cleanCategoryOverrides.length,
     serviceOverridesCount: cleanServiceOverrides.length,
+    policyVersion: nextVersion,
     effectiveFrom: nextEffectiveFrom,
     reason: String(reason || '').trim(),
   };
@@ -174,6 +198,7 @@ async function updateWarrantyConfig({
       $set: {
         enabled: nextEnabled,
         defaultWarrantyDays: parsedDays,
+        policyVersion: nextVersion,
         categoryOverrides: cleanCategoryOverrides,
         serviceOverrides: cleanServiceOverrides,
         effectiveFrom: nextEffectiveFrom,
@@ -194,8 +219,122 @@ async function updateWarrantyConfig({
   return updated;
 }
 
+/**
+ * Authorized Admin manual override for ONE specific existing booking.
+ * Never mutates other bookings; preserves immutable override audit history.
+ */
+async function overrideBookingGuarantee({
+  bookingId,
+  newGuaranteePeriodDays,
+  reason,
+  adminId,
+  adminName = 'Admin',
+}) {
+  const days = Number(newGuaranteePeriodDays);
+  if (!Number.isInteger(days) || days < 0 || days > 365) {
+    const err = new Error('Guarantee period must be an integer between 0 and 365 days.');
+    err.status = 400;
+    throw err;
+  }
+  const cleanReason = String(reason || '').trim();
+  if (cleanReason.length < 4) {
+    const err = new Error('A mandatory reason (at least 4 characters) is required for booking guarantee override.');
+    err.status = 400;
+    throw err;
+  }
+  if (!adminId) {
+    const err = new Error('Admin identity is required.');
+    err.status = 403;
+    throw err;
+  }
+
+  const bid = String(bookingId || '').trim();
+  const orQuery = [{ customId: bid }];
+  if (/^[0-9a-fA-F]{24}$/.test(bid)) orQuery.push({ _id: bid });
+  const booking = await Booking.findOne({ $or: orQuery });
+  if (!booking) {
+    const err = new Error('Booking not found.');
+    err.status = 404;
+    throw err;
+  }
+
+  const previousDays =
+    typeof booking.guaranteePeriodDays === 'number'
+      ? booking.guaranteePeriodDays
+      : (typeof booking.warrantyDays === 'number' ? booking.warrantyDays : null);
+  const previousExpiresAt = booking.guaranteeExpiresAt || booking.warrantyEndDate || null;
+  const previousSource = booking.guaranteeSource || null;
+
+  const isCompleted = ['Completed', 'COMPLETED', 'Finished', 'Settled'].includes(booking.status);
+  const startAt =
+    booking.guaranteeStartAt ||
+    (isCompleted ? (booking.finishedAt || booking.updatedAt || booking.createdAt) : null);
+  const newExpiresAt = startAt ? computeGuaranteeExpiry(startAt, days) : null;
+
+  const overrideEntry = {
+    previousDays,
+    newDays: days,
+    previousExpiresAt,
+    newExpiresAt,
+    previousSource,
+    adminId: String(adminId),
+    adminName: String(adminName || 'Admin'),
+    reason: cleanReason,
+    changedAt: new Date(),
+  };
+
+  booking.guaranteePeriodDays = days;
+  booking.warrantyDays = days;
+  booking.warrantyEnabled = days > 0;
+  booking.guaranteeSource = 'MANUAL_OVERRIDE';
+  booking.guaranteeReviewRequired = false;
+  if (startAt && !booking.guaranteeStartAt) {
+    booking.guaranteeStartAt = new Date(startAt);
+  }
+  booking.guaranteeExpiresAt = newExpiresAt;
+  booking.warrantyEndDate = newExpiresAt;
+  if (!Array.isArray(booking.guaranteeOverrideHistory)) {
+    booking.guaranteeOverrideHistory = [];
+  }
+  booking.guaranteeOverrideHistory.push(overrideEntry);
+  await booking.save();
+
+  const canonicalBookingId = booking.customId || booking._id.toString();
+  const existingGuarantee = await ServiceGuarantee.findOne({
+    $or: [{ originalBookingId: canonicalBookingId }, { originalBooking: booking._id }],
+  });
+  if (existingGuarantee) {
+    existingGuarantee.warrantyDays = days;
+    if (newExpiresAt) {
+      existingGuarantee.endDate = newExpiresAt;
+      if (['ACTIVE', 'EXPIRED'].includes(existingGuarantee.status)) {
+        existingGuarantee.status = days > 0 && isWithinGuaranteePeriod(newExpiresAt) ? 'ACTIVE' : 'EXPIRED';
+      }
+    }
+    await existingGuarantee.save();
+  }
+
+  await HomeServiceRecord.updateOne(
+    { bookingId: canonicalBookingId },
+    {
+      $set: {
+        ...(newExpiresAt ? { 'guarantee.endDate': newExpiresAt } : {}),
+        ...(existingGuarantee ? { 'guarantee.status': existingGuarantee.status } : {}),
+      },
+    }
+  ).catch(() => {});
+
+  return {
+    booking: booking.toObject(),
+    overrideEntry,
+  };
+}
+
 module.exports = {
   getOrCreateWarrantyConfig,
   resolveApplicableWarrantyPolicy,
   updateWarrantyConfig,
+  overrideBookingGuarantee,
+  computeGuaranteeExpiry,
+  isWithinGuaranteePeriod,
 };

@@ -2784,6 +2784,17 @@ function formatBooking(b, role = 'customer') {
     cancellationRole: b.cancellationRole || null,
     serviceAreaCode: b.serviceAreaCode || 'TRICHY_CENTRAL',
     isServiceAreaVerified: b.isServiceAreaVerified !== false,
+    warrantyEnabled: b.warrantyEnabled !== undefined ? b.warrantyEnabled : null,
+    warrantyDays: typeof b.guaranteePeriodDays === 'number' ? b.guaranteePeriodDays : (typeof b.warrantyDays === 'number' ? b.warrantyDays : null),
+    warrantyEndDate: b.guaranteeExpiresAt || b.warrantyEndDate || null,
+    guaranteePeriodDays: typeof b.guaranteePeriodDays === 'number' ? b.guaranteePeriodDays : (typeof b.warrantyDays === 'number' ? b.warrantyDays : null),
+    guaranteeStartAt: b.guaranteeStartAt || null,
+    guaranteeExpiresAt: b.guaranteeExpiresAt || b.warrantyEndDate || null,
+    guaranteeSource: b.guaranteeSource || null,
+    guaranteePolicyVersion: b.guaranteePolicyVersion || null,
+    guaranteeSnapshotAt: b.guaranteeSnapshotAt || null,
+    guaranteeReviewRequired: Boolean(b.guaranteeReviewRequired),
+    ...(isAdmin ? { guaranteeOverrideHistory: Array.isArray(b.guaranteeOverrideHistory) ? b.guaranteeOverrideHistory : [] } : {}),
     canCancel,
     cancellationWindowExpiresAt,
     cancellationRemainingSeconds,
@@ -6354,6 +6365,14 @@ async function handleCreateBooking(req, res) {
   // Canonical scheduling ISO date computation
   const bookingDateStr = date || new Date(Date.now() + 86400000).toISOString().split('T')[0];
   const bookingTimeStr = slot || time || '10:00 AM';
+  const effectiveCategoryName = category || (cartItems && cartItems[0] && cartItems[0].category) || 'Home Service';
+
+  // Authoritative booking-level guarantee snapshot at creation time (never trust client-supplied duration)
+  const guaranteePolicy = await warrantyService.resolveApplicableWarrantyPolicy(
+    effectiveServiceName,
+    effectiveCategoryName
+  );
+  const guaranteeSnapshotAt = new Date();
 
   const newBooking = await Booking.create({
     customId: bookingId,
@@ -6362,7 +6381,16 @@ async function handleCreateBooking(req, res) {
     customerName: req.auth.name || (user ? user.name : 'Customer'),
     customerPhone: (user && user.phone) || '+919876543210',
     service: effectiveServiceName,
-    category: category || (cartItems && cartItems[0] && cartItems[0].category) || 'Home Service',
+    category: effectiveCategoryName,
+    warrantyEnabled: Boolean(guaranteePolicy.enabled),
+    warrantyDays: Number(guaranteePolicy.warrantyDays || 0),
+    warrantyEndDate: null,
+    guaranteePeriodDays: Number(guaranteePolicy.warrantyDays || 0),
+    guaranteeStartAt: null,
+    guaranteeExpiresAt: null,
+    guaranteeSource: guaranteePolicy.guaranteeSource || 'GLOBAL',
+    guaranteePolicyVersion: guaranteePolicy.policyVersion || 1,
+    guaranteeSnapshotAt,
     providerId: null,
     providerName: null,
     providerPhone: null,
@@ -8616,12 +8644,24 @@ app.post('/api/guarantees/:id/revisit', authRequired, requireRoles('customer'), 
       return res.status(403).json({ error: 'Unauthorized.', code: 'FORBIDDEN' });
     }
 
-    // 2. Expiry validation (7 days from actual completion date)
-    if (Date.now() > guarantee.endDate.getTime()) {
+    // 2. Expiry validation using original booking's stored guarantee snapshot
+    const originalBookingPre = await Booking.findOne({
+      $or: [{ customId: guarantee.originalBookingId }, { _id: guarantee.originalBooking }],
+    });
+    const effectiveExpiresAt =
+      originalBookingPre?.guaranteeExpiresAt || originalBookingPre?.warrantyEndDate || guarantee.endDate;
+    const effectiveDays =
+      typeof originalBookingPre?.guaranteePeriodDays === 'number'
+        ? originalBookingPre.guaranteePeriodDays
+        : (typeof originalBookingPre?.warrantyDays === 'number'
+            ? originalBookingPre.warrantyDays
+            : guarantee.warrantyDays);
+
+    if (!warrantyService.isWithinGuaranteePeriod(effectiveExpiresAt)) {
       guarantee.status = 'EXPIRED';
       await guarantee.save();
       return res.status(400).json({
-        error: 'The 7-day guarantee window for this booking has expired.',
+        error: `The ${effectiveDays}-day guarantee window for this booking has expired.`,
         code: 'GUARANTEE_EXPIRED',
       });
     }
@@ -8815,6 +8855,65 @@ async function handleAdminWarrantyUpdate(req, res) {
 
 app.put('/api/admin/warranty', authRequired, requireRoles('admin'), handleAdminWarrantyUpdate);
 app.patch('/api/admin/warranty', authRequired, requireRoles('admin'), handleAdminWarrantyUpdate);
+
+app.post('/api/admin/bookings/:id/guarantee-override', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const newDays = req.body?.guaranteePeriodDays ?? req.body?.warrantyDays;
+    const reason = req.body?.reason;
+    const result = await warrantyService.overrideBookingGuarantee({
+      bookingId: req.params.id,
+      newGuaranteePeriodDays: newDays,
+      reason,
+      adminId: req.auth.sub,
+      adminName: req.auth.name || 'Admin',
+    });
+
+    await logFinancialAudit(
+      'ADMIN_BOOKING_GUARANTEE_OVERRIDE',
+      result.booking.customId || String(result.booking._id),
+      req.auth.sub,
+      'admin',
+      0,
+      result.overrideEntry
+    );
+
+    return res.json({
+      success: true,
+      booking: formatBooking(result.booking, 'admin'),
+      overrideEntry: result.overrideEntry,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to override booking guarantee.' });
+  }
+});
+
+app.get('/api/admin/warranty/historical-review', authRequired, requireRoles('admin'), async (req, res) => {
+  try {
+    const missing = await Booking.find({
+      guaranteePeriodDays: null,
+      warrantyDays: null,
+    })
+      .select('customId customerName service category status createdAt finishedAt guaranteeReviewRequired')
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+    return res.json({
+      count: missing.length,
+      bookings: missing.map(b => ({
+        id: b.customId || String(b._id),
+        customerName: b.customerName,
+        service: b.service,
+        category: b.category,
+        status: b.status,
+        createdAt: b.createdAt,
+        finishedAt: b.finishedAt || null,
+        guaranteeReviewRequired: true,
+      })),
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to inspect historical guarantee records.' });
+  }
+});
 
 // 7. Admin Guarantees Management
 app.get('/api/admin/guarantees', authRequired, requireRoles('admin'), async (req, res) => {
@@ -9208,6 +9307,12 @@ function formatWorkerJob(b, workerIdOrUser) {
     originalBookingId: b.originalBookingId || null,
     guaranteeId: b.guaranteeId || null,
     revisitReason: b.revisitReason || null,
+    guaranteePeriodDays: typeof b.guaranteePeriodDays === 'number' ? b.guaranteePeriodDays : (typeof b.warrantyDays === 'number' ? b.warrantyDays : null),
+    warrantyDays: typeof b.guaranteePeriodDays === 'number' ? b.guaranteePeriodDays : (typeof b.warrantyDays === 'number' ? b.warrantyDays : null),
+    guaranteeStartAt: b.guaranteeStartAt || null,
+    guaranteeExpiresAt: b.guaranteeExpiresAt || b.warrantyEndDate || null,
+    warrantyEndDate: b.guaranteeExpiresAt || b.warrantyEndDate || null,
+    guaranteeSource: b.guaranteeSource || null,
     revisitOriginalIssue: b.revisitOriginalIssue || null,
     isAssigned,
   };
@@ -11521,7 +11626,7 @@ async function enrichAccountsWithWorkerMetadata(accounts = [], defaultRatePercen
   if (!Array.isArray(accounts) || accounts.length === 0) return accounts;
   try {
     const workers = await User.find({ role: { $in: CANONICAL_WORKER_ROLES } })
-      .select('_id customId name employeeId phone status banReason')
+      .select('_id customId name employeeId phone status banReason kycStatus')
       .lean();
     const byId = new Map();
     for (const w of workers) {
@@ -11539,6 +11644,7 @@ async function enrichAccountsWithWorkerMetadata(accounts = [], defaultRatePercen
         employeeId: acc.employeeId || w?.employeeId || '',
         phone: acc.phone || w?.phone || '',
         accountStatus: w?.status || 'active',
+        kycStatus: w?.kycStatus || null,
         banReason: w?.banReason || null,
         totalCustomerCollections: totalCollections,
         commissionRatePercent: acc.commissionRatePercent ?? defaultRatePercent,
@@ -11564,19 +11670,29 @@ app.get('/api/admin/finance/partners', authRequired, requireRoles('admin'), fina
 
   const [overview, workers] = await Promise.all([
     financeService.getAdminFinanceOverview(),
-    User.find({ role: { $in: CANONICAL_WORKER_ROLES } })
-      .select('_id customId name employeeId phone status banReason')
+    User.find({
+      role: { $in: CANONICAL_WORKER_ROLES },
+      kycStatus: { $in: ['approved', 'APPROVED', 'Approved'] },
+    })
+      .select('_id customId name employeeId phone status banReason kycStatus')
       .lean(),
   ]);
 
+  const approvedIds = new Set();
+  for (const w of workers) {
+    if (w._id) approvedIds.add(String(w._id));
+    if (w.customId) approvedIds.add(String(w.customId));
+  }
+
   const ratePct = overview?.commissionConfig?.ratePercent ?? null;
-  const enriched = await enrichAccountsWithWorkerMetadata(overview.partnerAccounts || [], ratePct);
+  const enrichedAll = await enrichAccountsWithWorkerMetadata(overview.partnerAccounts || [], ratePct);
+  const enriched = enrichedAll.filter(acc => approvedIds.has(String(acc.partnerId)));
   const byPartnerId = new Map();
   for (const acc of enriched) {
     byPartnerId.set(String(acc.partnerId), acc);
   }
 
-  // Merge workers who do not yet have a PartnerFinancialAccount row so real backend search finds all partners
+  // Merge KYC-approved workers who do not yet have a PartnerFinancialAccount row
   const merged = [...enriched];
   for (const w of workers) {
     const pid = String(w.customId || w._id);
@@ -11587,6 +11703,7 @@ app.get('/api/admin/finance/partners', authRequired, requireRoles('admin'), fina
       employeeId: w.employeeId || '',
       phone: w.phone || '',
       accountStatus: w.status || 'active',
+      kycStatus: w.kycStatus || 'approved',
       banReason: w.banReason || null,
       totalCodCollected: 0,
       totalCustomerOnlinePayments: 0,

@@ -92,6 +92,7 @@ async function run() {
     passwordHash: hash,
     role: 'worker',
     status: 'active',
+    kycStatus: 'approved',
     emailVerified: true,
   });
   const partner2 = await User.create({
@@ -102,6 +103,29 @@ async function run() {
     passwordHash: hash,
     role: 'Partner',
     status: 'active',
+    kycStatus: 'approved',
+    emailVerified: true,
+  });
+  const partnerPending = await User.create({
+    customId: `WRK_PEND_${ts}`,
+    employeeId: '903',
+    name: 'Pending KYC Partner',
+    email: `pending.${ts}@homestepin.com`,
+    passwordHash: hash,
+    role: 'worker',
+    status: 'active',
+    kycStatus: 'pending',
+    emailVerified: true,
+  });
+  const partnerRejected = await User.create({
+    customId: `WRK_REJ_${ts}`,
+    employeeId: '904',
+    name: 'Rejected KYC Partner',
+    email: `rejected.${ts}@homestepin.com`,
+    passwordHash: hash,
+    role: 'worker',
+    status: 'active',
+    kycStatus: 'rejected',
     emailVerified: true,
   });
 
@@ -142,23 +166,64 @@ async function run() {
     collectedBy: partner1.customId,
     collectedAt: new Date(),
   });
+  // Seed historical COD/commission record on rejected partner to verify it is excluded from active list yet preserved in DB
+  await financeService.enqueueCodCollectionEvent({
+    booking: {
+      customId: `BK_REJ_1_${ts}`,
+      providerId: partnerRejected.customId,
+      providerName: partnerRejected.name,
+      service: 'Plumbing',
+      priceNum: 500,
+    },
+    payment: { amount: 500 },
+    collectedBy: partnerRejected.customId,
+    collectedAt: new Date(),
+  });
   await financeService.processFinanceOutbox(10);
 
-  // 1-3: Partner list & search by name / Partner ID
-  const [allRes, byName, byId, unauthList] = await Promise.all([
+  // 1-3: Partner list (KYC-approved only) & search by name / Partner ID
+  const [allRes, byName, byId, searchPend, searchRej, unauthList] = await Promise.all([
     request('GET', '/api/admin/finance/partners?page=1&limit=100', adminToken),
     request('GET', '/api/admin/finance/partners?search=Arun%20Kumar', adminToken),
     request('GET', `/api/admin/finance/partners?search=${encodeURIComponent(partner2.customId)}`, adminToken),
+    request('GET', '/api/admin/finance/partners?search=Pending%20KYC', adminToken),
+    request('GET', '/api/admin/finance/partners?search=Rejected%20KYC', adminToken),
     request('GET', '/api/admin/finance/partners', partner1Token),
   ]);
   check(
-    '1-3 & 17. All registered partners appear, search by Name & Partner ID works, unauthorized rejected (403)',
+    '1-3 & 17. Only KYC-approved partners appear (pending & rejected excluded even from search), search works, unauthorized rejected (403)',
     allRes.status === 200 &&
       allRes.data?.partners?.some(p => p.partnerId === partner1.customId) &&
       allRes.data?.partners?.some(p => p.partnerId === partner2.customId) &&
+      !allRes.data?.partners?.some(p => p.partnerId === partnerPending.customId) &&
+      !allRes.data?.partners?.some(p => p.partnerId === partnerRejected.customId) &&
       byName.data?.partners?.some(p => p.partnerId === partner1.customId) &&
       byId.data?.partners?.some(p => p.partnerId === partner2.customId) &&
+      (searchPend.data?.partners?.length || 0) === 0 &&
+      (searchRej.data?.partners?.length || 0) === 0 &&
       unauthList.status === 403
+  );
+
+  // KYC approval & revocation workflow + historical record preservation
+  const approveKycRes = await request('PATCH', `/api/admin/workers/${encodeURIComponent(partnerPending.customId)}/kyc`, adminToken, {
+    status: 'approved',
+    notes: 'Verified KYC docs',
+  });
+  const afterApproveList = await request('GET', '/api/admin/finance/partners?page=1&limit=100', adminToken);
+  const revokeKycRes = await request('PATCH', `/api/admin/workers/${encodeURIComponent(partnerPending.customId)}/kyc`, adminToken, {
+    status: 'rejected',
+    notes: 'KYC revoked',
+  });
+  const afterRevokeList = await request('GET', '/api/admin/finance/partners?page=1&limit=100', adminToken);
+  const rejectedPartnerDetail = await request('GET', `/api/admin/finance/partners/${encodeURIComponent(partnerRejected.customId)}`, adminToken);
+  check(
+    'KYC-1. Newly approved partner appears on refresh, revoked partner disappears, and excluded partner historical finance records remain preserved',
+    approveKycRes.status === 200 &&
+      afterApproveList.data?.partners?.some(p => p.partnerId === partnerPending.customId) &&
+      revokeKycRes.status === 200 &&
+      !afterRevokeList.data?.partners?.some(p => p.partnerId === partnerPending.customId) &&
+      (rejectedPartnerDetail.data?.codHistory?.length || 0) === 1 &&
+      (rejectedPartnerDetail.data?.earnings?.length || 0) === 1
   );
 
   // Create temp local screenshot file for payment proof

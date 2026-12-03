@@ -83,27 +83,34 @@ async function createOrUpdatePassportAndGuarantee(booking) {
   let endDate = startDate;
   let guaranteeDoc = existingGuarantee;
 
+  let guaranteeSource = booking.guaranteeSource || null;
+  let guaranteePolicyVersion = booking.guaranteePolicyVersion || null;
+
   if (existingGuarantee) {
     warrantyDays = Number(existingGuarantee.warrantyDays || 0);
     warrantyEnabled = warrantyDays > 0;
     startDate = new Date(existingGuarantee.startDate || completionDate);
     endDate = new Date(existingGuarantee.endDate || completionDate);
   } else {
-    if (typeof booking.warrantyDays === 'number') {
+    if (typeof booking.guaranteePeriodDays === 'number') {
+      warrantyDays = Math.max(0, Math.round(booking.guaranteePeriodDays));
+      warrantyEnabled = booking.warrantyEnabled !== false && warrantyDays > 0;
+    } else if (typeof booking.warrantyDays === 'number') {
       warrantyDays = Math.max(0, Math.round(booking.warrantyDays));
       warrantyEnabled = booking.warrantyEnabled !== false && warrantyDays > 0;
     } else {
       const policy = await warrantyService.resolveApplicableWarrantyPolicy(
         booking.service,
-        booking.category,
-        booking.createdAt || completionDate
+        booking.category
       );
       warrantyEnabled = Boolean(policy.enabled && policy.warrantyDays > 0);
       warrantyDays = policy.warrantyDays;
+      guaranteeSource = policy.guaranteeSource || 'GLOBAL';
+      guaranteePolicyVersion = policy.policyVersion || 1;
     }
 
-    endDate = new Date(startDate.getTime() + warrantyDays * 24 * 60 * 60 * 1000);
-    const isPastExpiry = Date.now() > endDate.getTime();
+    endDate = warrantyService.computeGuaranteeExpiry(startDate, warrantyDays);
+    const isPastExpiry = !warrantyService.isWithinGuaranteePeriod(endDate);
     const guaranteeStatus = booking.isGuaranteeRevisit ? 'RESOLVED' : (isPastExpiry ? 'EXPIRED' : 'ACTIVE');
     const guaranteeId = `GRT-${bookingId.replace(/^BK-/, '')}`;
 
@@ -144,6 +151,11 @@ async function createOrUpdatePassportAndGuarantee(booking) {
             warrantyEnabled,
             warrantyDays,
             warrantyEndDate: warrantyEnabled ? endDate : null,
+            guaranteePeriodDays: warrantyDays,
+            guaranteeStartAt: warrantyEnabled ? startDate : null,
+            guaranteeExpiresAt: warrantyEnabled ? endDate : null,
+            ...(guaranteeSource ? { guaranteeSource } : {}),
+            ...(guaranteePolicyVersion ? { guaranteePolicyVersion } : {}),
           },
         }
       ).catch(() => {});
