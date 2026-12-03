@@ -43,9 +43,21 @@ const userSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['active', 'disabled', 'suspended', 'pending_verification'],
+      enum: ['active', 'disabled', 'suspended', 'banned', 'pending_verification'],
       default: 'active',
       index: true,
+    },
+    banReason: {
+      type: String,
+      default: null,
+    },
+    bannedAt: {
+      type: Date,
+      default: null,
+    },
+    bannedBy: {
+      type: String,
+      default: null,
     },
     emailVerified: {
       type: Boolean,

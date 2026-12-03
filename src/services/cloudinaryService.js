@@ -1,4 +1,6 @@
 const cloudinary = require('cloudinary').v2;
+const fs = require('fs');
+const path = require('path');
 const streamifier = require('stream');
 
 /**
@@ -171,11 +173,154 @@ async function replaceServiceImage(oldPublicId, newBuffer, options = {}) {
   return uploadResult;
 }
 
+/**
+ * Resolve a local temporary upload URL (/uploads/... or /public/uploads/...) to an absolute path inside backend/.
+ */
+function resolveLocalUploadPath(proofUrl) {
+  if (!proofUrl || typeof proofUrl !== 'string') return null;
+  const trimmed = proofUrl.trim();
+  const backendRoot = path.resolve(__dirname, '..', '..');
+  if (trimmed.startsWith('/public/uploads/')) {
+    const rel = trimmed.replace(/^\/+/, '');
+    const candidate = path.resolve(backendRoot, rel);
+    if (candidate.startsWith(path.resolve(backendRoot, 'public', 'uploads'))) return candidate;
+  }
+  if (trimmed.startsWith('/uploads/')) {
+    const rel = trimmed.replace(/^\/uploads\//, '');
+    const publicCandidate = path.resolve(backendRoot, 'public', 'uploads', rel);
+    if (publicCandidate.startsWith(path.resolve(backendRoot, 'public', 'uploads')) && fs.existsSync(publicCandidate)) {
+      return publicCandidate;
+    }
+    const uploadsCandidate = path.resolve(backendRoot, 'uploads', rel);
+    if (uploadsCandidate.startsWith(path.resolve(backendRoot, 'uploads'))) return uploadsCandidate;
+  }
+  return null;
+}
+
+/**
+ * Upload a partner payment proof screenshot to Cloudinary folder 'homestepin/payment-proofs'.
+ * Supports: Buffer, data:image/... base64 URI, local /uploads/... temp file, or https:// URL.
+ * Throws if Cloudinary is unconfigured or if secure_url / public_id is missing.
+ */
+async function uploadPaymentProof(source, options = {}) {
+  if (!isCloudinaryConfigured()) {
+    const err = new Error(
+      'Cloudinary is not configured. Payment cannot be confirmed without permanent Cloudinary storage.'
+    );
+    err.status = 503;
+    err.code = 'CLOUDINARY_NOT_CONFIGURED';
+    throw err;
+  }
+
+  initCloudinary();
+
+  let bufferToUpload = null;
+  let remoteSource = null;
+
+  if (Buffer.isBuffer(source)) {
+    bufferToUpload = source;
+  } else if (typeof source === 'string') {
+    const trimmed = source.trim();
+    if (!trimmed) {
+      const err = new Error('Payment proof screenshot is missing.');
+      err.status = 400;
+      err.code = 'MISSING_PAYMENT_PROOF';
+      throw err;
+    }
+    const dataMatch = trimmed.match(/^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/);
+    if (dataMatch) {
+      bufferToUpload = Buffer.from(dataMatch[1], 'base64');
+    } else if (trimmed.startsWith('/uploads/') || trimmed.startsWith('/public/uploads/')) {
+      const localPath = resolveLocalUploadPath(trimmed);
+      if (!localPath || !fs.existsSync(localPath)) {
+        const err = new Error(`Temporary payment proof file not found: ${trimmed}`);
+        err.status = 404;
+        err.code = 'TEMP_PROOF_NOT_FOUND';
+        throw err;
+      }
+      bufferToUpload = fs.readFileSync(localPath);
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      remoteSource = trimmed;
+    } else {
+      const err = new Error('Unsupported payment proof format for Cloudinary upload.');
+      err.status = 400;
+      err.code = 'INVALID_PAYMENT_PROOF';
+      throw err;
+    }
+  } else {
+    const err = new Error('Invalid payment proof source.');
+    err.status = 400;
+    err.code = 'INVALID_PAYMENT_PROOF';
+    throw err;
+  }
+
+  const uploadOpts = {
+    folder: 'homestepin/payment-proofs',
+    resource_type: 'image',
+    allowed_formats: ['jpg', 'jpeg', 'png', 'webp'],
+    transformation: [{ quality: 'auto:good' }, { fetch_format: 'auto' }],
+    ...options,
+  };
+
+  let result;
+  if (bufferToUpload) {
+    result = await new Promise((resolve, reject) => {
+      const uploadStream = cloudinary.uploader.upload_stream(uploadOpts, (error, res) => {
+        if (error) return reject(new Error(`Cloudinary payment proof upload failed: ${error.message}`));
+        return resolve(res);
+      });
+      uploadStream.end(bufferToUpload);
+    });
+  } else {
+    result = await cloudinary.uploader.upload(remoteSource, uploadOpts);
+  }
+
+  if (!result || !result.secure_url || !result.public_id) {
+    const err = new Error('Cloudinary upload did not return a valid permanent URL and public_id.');
+    err.status = 502;
+    err.code = 'CLOUDINARY_INVALID_RESPONSE';
+    throw err;
+  }
+
+  return {
+    secure_url: result.secure_url,
+    public_id: result.public_id,
+    asset_id: result.asset_id || null,
+    folder: result.folder || 'homestepin/payment-proofs',
+    format: result.format || null,
+    width: result.width || null,
+    height: result.height || null,
+    bytes: result.bytes || null,
+  };
+}
+
+/**
+ * Safely delete a temporary local screenshot only after permanent Cloudinary storage & DB save succeed.
+ */
+async function deleteTemporaryProofFile(proofUrl) {
+  const localPath = resolveLocalUploadPath(proofUrl);
+  if (!localPath) {
+    return { deleted: false, reason: 'not_local_temp_file' };
+  }
+  try {
+    if (fs.existsSync(localPath)) {
+      fs.unlinkSync(localPath);
+      return { deleted: true, path: localPath };
+    }
+    return { deleted: false, reason: 'already_removed' };
+  } catch (err) {
+    return { deleted: false, reason: 'cleanup_failed', error: err.message };
+  }
+}
+
 module.exports = {
   cloudinary,
   isCloudinaryConfigured,
   uploadServiceImage,
   deleteServiceImage,
   replaceServiceImage,
+  uploadPaymentProof,
+  deleteTemporaryProofFile,
+  resolveLocalUploadPath,
 };
 

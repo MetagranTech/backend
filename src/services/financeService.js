@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const FinanceOutbox = require('../models/FinanceOutbox');
 const { getFinanceConnection, connectFinanceDb } = require('../financeDb');
 const { getFinanceModels } = require('../models/financeModels');
+const cloudinaryService = require('./cloudinaryService');
 
 function roundInr(value) {
   const num = Number(value);
@@ -480,32 +481,98 @@ async function reconcileFinanceDatabase({ BookingModel, PaymentModel }) {
 
 // ── Partner APIs ──────────────────────────────────────────────────────
 
+function getIstDateBoundaries(now = new Date()) {
+  const IST_OFFSET_MS = 330 * 60 * 1000;
+  const istNow = new Date(now.getTime() + IST_OFFSET_MS);
+  const y = istNow.getUTCFullYear();
+  const m = istNow.getUTCMonth();
+  const d = istNow.getUTCDate();
+  const dayOfWeek = istNow.getUTCDay() || 7; // Monday = 1 ... Sunday = 7
+
+  const startOfToday = new Date(Date.UTC(y, m, d, 0, 0, 0, 0) - IST_OFFSET_MS);
+  const startOfWeek = new Date(Date.UTC(y, m, d - dayOfWeek + 1, 0, 0, 0, 0) - IST_OFFSET_MS);
+  const startOfMonth = new Date(Date.UTC(y, m, 1, 0, 0, 0, 0) - IST_OFFSET_MS);
+  return { startOfToday, startOfWeek, startOfMonth };
+}
+
+async function getPartnerPeriodEarnings(partnerId, now = new Date()) {
+  const models = getModels();
+  const pid = String(partnerId);
+  const { startOfToday, startOfWeek, startOfMonth } = getIstDateBoundaries(now);
+
+  const earnings = await models.PartnerEarning.find({ partnerId: pid, status: 'EARNED' }).lean();
+  let todayPaise = 0;
+  let weekPaise = 0;
+  let monthPaise = 0;
+  let totalNetPaise = 0;
+  let totalGrossPaise = 0;
+  let totalCommissionPaise = 0;
+  let todayCompletedCount = 0;
+
+  for (const e of earnings) {
+    const grossP = toPaise(e.grossAmount);
+    const commP = toPaise(e.commissionAmount);
+    const netP = Math.max(0, grossP - commP);
+    totalGrossPaise += grossP;
+    totalCommissionPaise += commP;
+    totalNetPaise += netP;
+
+    const dt = e.earnedAt ? new Date(e.earnedAt) : new Date(e.createdAt || now);
+    if (dt >= startOfToday) {
+      todayPaise += netP;
+      todayCompletedCount++;
+    }
+    if (dt >= startOfWeek) weekPaise += netP;
+    if (dt >= startOfMonth) monthPaise += netP;
+  }
+
+  return {
+    todayEarnings: fromPaise(todayPaise),
+    weekEarnings: fromPaise(weekPaise),
+    monthEarnings: fromPaise(monthPaise),
+    totalEarnings: fromPaise(totalNetPaise),
+    totalGrossEarnings: fromPaise(totalGrossPaise),
+    totalCommissionGenerated: fromPaise(totalCommissionPaise),
+    todayCompletedCount,
+    completedCount: earnings.length,
+  };
+}
+
 async function getPartnerFinancialSummary(partnerId) {
   const models = getModels();
   const pid = String(partnerId);
-  const [account, activeCommission, pendingSettlementDocs, upiSettings] = await Promise.all([
+  const [rawAccount, activeCommission, pendingSettlementDocs, upiSettings] = await Promise.all([
     getOrCreatePartnerAccount(models, pid),
     getActiveCommissionConfig(),
     models.PartnerAdminSettlement.find({
       partnerId: pid,
-      status: { $in: ['PENDING', 'INFO_REQUESTED'] },
+      status: { $in: ['PENDING', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'] },
     })
       .select('amount')
       .lean(),
     models.AdminUpiSettings.findOne({ settingsId: 'default' }).lean(),
   ]);
 
+  const { enrichedAccounts } = await computeAuthoritativePartnerLedgers(models, [
+    rawAccount.toObject ? rawAccount.toObject() : rawAccount,
+  ]);
+  const account = enrichedAccounts[0] || rawAccount;
+
+  const grossPaise = toPaise(account.grossEarnings);
+  const generatedPaise = toPaise(account.commissionGenerated ?? account.totalCommissionPayable);
+  const codPaise = toPaise(account.totalCodCollected);
+  const authoritativeNetPaise = Math.max(0, grossPaise - generatedPaise);
   const pendingVerificationPaise = pendingSettlementDocs.reduce((sum, s) => sum + toPaise(s.amount), 0);
 
   return {
     partnerId: pid,
     currency: 'INR',
-    totalCodCollected: fromPaise(toPaise(account.totalCodCollected)),
-    totalCustomerOnlinePayments: Math.max(0, fromPaise(toPaise(account.grossEarnings) - toPaise(account.totalCodCollected))),
-    grossEarnings: fromPaise(toPaise(account.grossEarnings)),
-    netEarnings: fromPaise(toPaise(account.netEarnings)),
-    totalCommissionPayable: fromPaise(toPaise(account.totalCommissionPayable)),
-    totalCommissionGenerated: fromPaise(toPaise(account.totalCommissionPayable)),
+    totalCodCollected: fromPaise(codPaise),
+    totalCustomerOnlinePayments: Math.max(0, fromPaise(grossPaise - codPaise)),
+    grossEarnings: fromPaise(grossPaise),
+    netEarnings: fromPaise(authoritativeNetPaise),
+    totalCommissionPayable: fromPaise(generatedPaise),
+    totalCommissionGenerated: fromPaise(generatedPaise),
     commissionPaid: fromPaise(toPaise(account.commissionPaid)),
     outstandingCommission: Math.max(0, fromPaise(toPaise(account.outstandingCommission))),
     pendingVerificationAmount: fromPaise(pendingVerificationPaise),
@@ -650,7 +717,7 @@ async function submitPartnerSettlement(partnerId, { amount, paymentMethod, utrRe
   const utrNormalized = utr.toUpperCase();
   const duplicateUtr = await models.PartnerAdminSettlement.findOne({
     utrReferenceNormalized: utrNormalized,
-    status: { $in: ['PENDING', 'APPROVED', 'INFO_REQUESTED'] },
+    status: { $in: ['PENDING', 'APPROVED', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'] },
   }).lean();
   if (duplicateUtr) {
     const err = new Error(`UTR / reference "${utr}" has already been submitted or verified.`);
@@ -775,7 +842,7 @@ async function computeAuthoritativePartnerLedgers(models, accounts) {
       if (payDt && (!p.lastPaymentAt || new Date(payDt) > new Date(p.lastPaymentAt))) {
         p.lastPaymentAt = payDt;
       }
-    } else if (s.status === 'PENDING' || s.status === 'INFO_REQUESTED') {
+    } else if (s.status === 'PENDING' || s.status === 'INFO_REQUESTED' || s.status === 'MORE_INFO_REQUIRED') {
       p.pendingClaimsCount += 1;
       p.pendingClaimsPaise += toPaise(s.amount);
     }
@@ -794,8 +861,8 @@ async function computeAuthoritativePartnerLedgers(models, accounts) {
     const p = ensure(adj.partnerId);
     const amtPaise = toPaise(adj.amount);
     const t = String(adj.type || '').toUpperCase();
-    if (t === 'CREDIT') p.creditsPaise += amtPaise;
-    else if (t === 'DEBIT') p.debitsPaise += amtPaise;
+    if (t === 'CREDIT' || t === 'MANUAL_SUBTRACT') p.creditsPaise += amtPaise;
+    else if (t === 'DEBIT' || t === 'MANUAL_ADD') p.debitsPaise += amtPaise;
     else if (t === 'WAIVER') p.waiversPaise += amtPaise;
     else if (t === 'CORRECTION') p.correctionsPaise += amtPaise;
   }
@@ -886,7 +953,7 @@ async function getAdminFinanceOverview() {
   const models = getModels();
   const [accounts, pendingSettlements, approvedSettlements, activeCommission, pendingOutboxCount, financeRecordCounts] = await Promise.all([
     models.PartnerFinancialAccount.find({}).sort({ outstandingCommission: -1 }).lean(),
-    models.PartnerAdminSettlement.find({ status: { $in: ['PENDING', 'INFO_REQUESTED'] } }).sort({ submittedAt: -1 }).lean(),
+    models.PartnerAdminSettlement.find({ status: { $in: ['PENDING', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'] } }).sort({ submittedAt: -1 }).lean(),
     models.PartnerAdminSettlement.find({ status: 'APPROVED' }).sort({ reviewedAt: -1 }).limit(50).lean(),
     getActiveCommissionConfig(new Date(), { bootstrap: false }),
     FinanceOutbox.countDocuments({ status: { $in: ['PENDING', 'FAILED'] } }),
@@ -944,6 +1011,7 @@ async function getAdminFinanceOverview() {
     totalCommissionPayable: fromPaise(totalsPaise.generated),
     totalCommissionGenerated: fromPaise(totalsPaise.generated),
     totalCommissionReceived: fromPaise(totalsPaise.manualPaid),
+    totalCommissionPaid: fromPaise(totalsPaise.totalPaid),
     totalHistoricalRazorpayReceived: fromPaise(totalsPaise.rzpPaid),
     totalOutstandingCommission: fromPaise(totalsPaise.displayedOutstanding),
     totalApprovedSettlementsAmount: fromPaise(totalsPaise.manualPaid),
@@ -996,11 +1064,13 @@ async function getAdminPartnerAccount(partnerId) {
   const models = getModels();
   const pid = String(partnerId);
   const rawAccount = await models.PartnerFinancialAccount.findOne({ partnerId: pid }).lean();
-  const [earnings, settlements, adjustments, ledger] = await Promise.all([
-    models.PartnerEarning.find({ partnerId: pid }).sort({ earnedAt: -1 }).limit(100).lean(),
-    models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1 }).limit(100).lean(),
-    models.FinancialAdjustment.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(100).lean(),
-    models.FinancialLedger.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(200).lean(),
+  const [earnings, codCollections, settlements, adjustments, ledger, historicalRazorpayPayments] = await Promise.all([
+    models.PartnerEarning.find({ partnerId: pid }).sort({ earnedAt: -1 }).limit(200).lean(),
+    models.CODCollection.find({ partnerId: pid }).sort({ collectedAt: -1 }).limit(200).lean(),
+    models.PartnerAdminSettlement.find({ partnerId: pid }).sort({ submittedAt: -1 }).limit(200).lean(),
+    models.FinancialAdjustment.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(200).lean(),
+    models.FinancialLedger.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(300).lean(),
+    models.PartnerCommissionPayment.find({ partnerId: pid }).sort({ createdAt: -1 }).limit(100).lean(),
   ]);
 
   let account = rawAccount;
@@ -1012,14 +1082,25 @@ async function getAdminPartnerAccount(partnerId) {
   return {
     account,
     earnings,
+    codHistory: codCollections,
     settlements,
     adjustments,
     ledger,
+    historicalRazorpayPayments,
   };
 }
 
-async function reviewSettlement(settlementId, { action, adminId, reason }) {
+async function reviewSettlement(
+  settlementId,
+  { action, adminId, reason, partnerId, idempotent = false, proofUploader, proofDeleter }
+) {
   const models = getModels();
+  const sid = String(settlementId || '').trim();
+  if (!sid) {
+    const err = new Error('Settlement ID is required.');
+    err.status = 400;
+    throw err;
+  }
   const act = String(action || '').toUpperCase();
   if (!['APPROVE', 'REJECT'].includes(act)) {
     const err = new Error('Action must be APPROVE or REJECT.');
@@ -1032,38 +1113,113 @@ async function reviewSettlement(settlementId, { action, adminId, reason }) {
     throw err;
   }
 
+  const existingPre = await models.PartnerAdminSettlement.findOne({ settlementId: sid }).lean();
+  if (!existingPre) {
+    const err = new Error('Settlement request not found.');
+    err.status = 404;
+    throw err;
+  }
+  if (partnerId && String(existingPre.partnerId) !== String(partnerId)) {
+    const err = new Error('Payment proof does not belong to the selected partner.');
+    err.status = 403;
+    throw err;
+  }
+  if (existingPre.status === 'APPROVED') {
+    if (act === 'APPROVE' && idempotent) {
+      return { ...existingPre, alreadyConfirmed: true };
+    }
+    const err = new Error('Settlement has already been approved. Duplicate review prevented.');
+    err.status = 409;
+    err.code = 'DUPLICATE_SETTLEMENT_REVIEW';
+    throw err;
+  }
+  if (!['PENDING', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'].includes(existingPre.status)) {
+    const err = new Error(`Settlement has already been ${existingPre.status.toLowerCase()}. Duplicate review prevented.`);
+    err.status = 409;
+    err.code = 'DUPLICATE_SETTLEMENT_REVIEW';
+    throw err;
+  }
+
+  const rawAccount = await getOrCreatePartnerAccount(models, existingPre.partnerId);
+  const { enrichedAccounts } = await computeAuthoritativePartnerLedgers(models, [rawAccount]);
+  const authoritativeAccount = enrichedAccounts[0] || rawAccount;
+  const beforeOutstandingPaise = toPaise(authoritativeAccount.outstandingCommission);
+  const beforeOutstanding = fromPaise(beforeOutstandingPaise);
+
+  let uploadResult = null;
+  let previousTempProofUrl = existingPre.paymentProofUrl || null;
+  const uploader = proofUploader || cloudinaryService.uploadPaymentProof;
+  const deleter = proofDeleter || cloudinaryService.deleteTemporaryProofFile;
+
+  if (act === 'APPROVE') {
+    const verifiedAmtPaise = toPaise(existingPre.verifiedAmount || existingPre.amount);
+    if (verifiedAmtPaise <= 0) {
+      const err = new Error('Payment amount must be positive.');
+      err.status = 400;
+      throw err;
+    }
+    if (verifiedAmtPaise > beforeOutstandingPaise + 1) {
+      const err = new Error(
+        `Claimed payment amount (₹${fromPaise(verifiedAmtPaise)}) exceeds partner outstanding commission (₹${beforeOutstanding}).`
+      );
+      err.status = 400;
+      err.code = 'AMOUNT_EXCEEDS_OUTSTANDING';
+      throw err;
+    }
+
+    // Step 6-7: Upload screenshot to Cloudinary BEFORE confirming payment or deducting commission
+    if (existingPre.paymentProofUrl && !existingPre.cloudinaryPublicId) {
+      uploadResult = await uploader(existingPre.paymentProofUrl, {
+        public_id: `proof_${existingPre.settlementId}`,
+      });
+      if (!uploadResult || !uploadResult.secure_url || !uploadResult.public_id) {
+        const err = new Error('Cloudinary upload failed to return permanent URL and public ID.');
+        err.status = 502;
+        err.code = 'CLOUDINARY_UPLOAD_FAILED';
+        throw err;
+      }
+    }
+  }
+
   const targetStatus = act === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+  const updateSet = {
+    status: targetStatus,
+    reviewedBy: String(adminId),
+    reviewedAt: new Date(),
+    rejectionReason: act === 'REJECT' ? String(reason).trim() : null,
+  };
+  if (uploadResult) {
+    updateSet.paymentProofUrl = uploadResult.secure_url;
+    updateSet.cloudinaryPublicId = uploadResult.public_id;
+    updateSet.cloudinaryAssetId = uploadResult.asset_id || null;
+    updateSet.cloudinaryFolder = uploadResult.folder || 'homestepin/payment-proofs';
+    updateSet.cloudinaryUploadedAt = new Date();
+    updateSet.previousTempProofUrl = previousTempProofUrl;
+    updateSet.tempProofCleanupStatus = previousTempProofUrl ? 'PENDING' : 'NONE';
+  }
 
   // Atomic transition from PENDING to APPROVED/REJECTED prevents duplicate approval race conditions
   const locked = await models.PartnerAdminSettlement.findOneAndUpdate(
-    { settlementId: String(settlementId), status: 'PENDING' },
-    {
-      $set: {
-        status: targetStatus,
-        reviewedBy: String(adminId),
-        reviewedAt: new Date(),
-        rejectionReason: act === 'REJECT' ? String(reason).trim() : null,
-      },
-    },
+    { settlementId: sid, status: { $in: ['PENDING', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'] } },
+    { $set: updateSet },
     { new: true }
   );
 
   if (!locked) {
-    const existing = await models.PartnerAdminSettlement.findOne({ settlementId: String(settlementId) }).lean();
+    const existing = await models.PartnerAdminSettlement.findOne({ settlementId: sid }).lean();
     if (!existing) {
       const err = new Error('Settlement request not found.');
       err.status = 404;
       throw err;
+    }
+    if (existing.status === 'APPROVED' && act === 'APPROVE' && idempotent) {
+      return { ...existing, alreadyConfirmed: true };
     }
     const err = new Error(`Settlement has already been ${existing.status.toLowerCase()}. Duplicate review prevented.`);
     err.status = 409;
     err.code = 'DUPLICATE_SETTLEMENT_REVIEW';
     throw err;
   }
-
-  const account = await getOrCreatePartnerAccount(models, locked.partnerId);
-  const beforeOutstandingPaise = toPaise(account.outstandingCommission);
-  const beforeOutstanding = fromPaise(beforeOutstandingPaise);
 
   if (act === 'APPROVE') {
     const verifiedAmtPaise = toPaise(locked.verifiedAmount || locked.amount);
@@ -1073,11 +1229,14 @@ async function reviewSettlement(settlementId, { action, adminId, reason }) {
 
     const setFields = {
       outstandingCommission: afterOutstanding,
-      overdueCommission: afterOutstanding <= 0 ? 0 : Math.min(fromPaise(toPaise(account.overdueCommission)), afterOutstanding),
+      overdueCommission:
+        afterOutstanding <= 0
+          ? 0
+          : Math.min(fromPaise(toPaise(authoritativeAccount.overdueCommission)), afterOutstanding),
       lastPaymentAt: new Date(),
       lastReconciledAt: new Date(),
     };
-    if (afterOutstanding <= 0 && account.restrictionStatus === 'COMMISSION_PAYMENT_HOLD') {
+    if (afterOutstanding <= 0 && authoritativeAccount.restrictionStatus === 'COMMISSION_PAYMENT_HOLD') {
       setFields.restrictionStatus = 'ACTIVE';
       setFields.restrictionReason = null;
       setFields.restrictedAt = null;
@@ -1109,7 +1268,12 @@ async function reviewSettlement(settlementId, { action, adminId, reason }) {
       description: `Admin verified partner ${locked.paymentMethod} payment ${locked.settlementId} (UTR: ${locked.utrReference})`,
       actorId: String(adminId),
       actorRole: 'admin',
-      metadata: { utrReference: locked.utrReference, paymentMethod: locked.paymentMethod },
+      metadata: {
+        utrReference: locked.utrReference,
+        paymentMethod: locked.paymentMethod,
+        paymentProofUrl: locked.paymentProofUrl,
+        cloudinaryPublicId: locked.cloudinaryPublicId || null,
+      },
     });
 
     await models.FinancialAuditLog.create({
@@ -1120,9 +1284,43 @@ async function reviewSettlement(settlementId, { action, adminId, reason }) {
       partnerId: locked.partnerId,
       settlementId: locked.settlementId,
       amount: amt,
-      beforeState: { outstandingCommission: beforeOutstanding, status: 'PENDING' },
-      afterState: { outstandingCommission: afterOutstanding, status: 'APPROVED' },
+      beforeState: { outstandingCommission: beforeOutstanding, status: existingPre.status },
+      afterState: {
+        outstandingCommission: afterOutstanding,
+        status: 'APPROVED',
+        cloudinaryPublicId: locked.cloudinaryPublicId || null,
+      },
     });
+
+    // Step 9: Delete temporary screenshot ONLY after Cloudinary upload & DB updates succeed
+    if (uploadResult && previousTempProofUrl) {
+      const cleanupRes = await deleter(previousTempProofUrl);
+      if (cleanupRes && cleanupRes.reason === 'cleanup_failed') {
+        await models.PartnerAdminSettlement.updateOne(
+          { settlementId: locked.settlementId },
+          {
+            $set: {
+              tempProofCleanupStatus: 'FAILED',
+              tempProofCleanupError: cleanupRes.error || 'Failed to delete temporary proof file.',
+            },
+          }
+        );
+        const outObj = locked.toObject ? locked.toObject() : { ...locked };
+        outObj.tempProofCleanupStatus = 'FAILED';
+        outObj.tempProofCleanupError = cleanupRes.error || 'Failed to delete temporary proof file.';
+        outObj.cleanupWarning = `Payment confirmed & stored in Cloudinary, but temp cleanup failed: ${outObj.tempProofCleanupError}`;
+        return outObj;
+      }
+      await models.PartnerAdminSettlement.updateOne(
+        { settlementId: locked.settlementId },
+        {
+          $set: {
+            tempProofCleanupStatus: cleanupRes?.deleted ? 'CLEANED' : 'NONE',
+            tempProofCleanupError: null,
+          },
+        }
+      );
+    }
   } else {
     await models.PartnerFinancialAccount.updateOne(
       { partnerId: locked.partnerId },
@@ -1154,7 +1352,7 @@ async function reviewSettlement(settlementId, { action, adminId, reason }) {
       partnerId: locked.partnerId,
       settlementId: locked.settlementId,
       amount: roundInr(locked.amount),
-      beforeState: { status: 'PENDING' },
+      beforeState: { status: existingPre.status },
       afterState: { status: 'REJECTED', rejectionReason: locked.rejectionReason },
     });
   }
@@ -1222,6 +1420,7 @@ async function createAdminAdjustment({ partnerId, type, amount, reason, adminId,
     amount: amt,
     currency: 'INR',
     reason: cleanReason,
+    reference: cleanRef,
     adminId: String(adminId),
     beforeOutstanding,
     afterOutstanding,
@@ -1501,7 +1700,7 @@ async function recordAdminCommissionPayment({
       {
         settlementId: String(settlementId),
         partnerId: pid,
-        status: { $in: ['PENDING', 'INFO_REQUESTED'] },
+        status: { $in: ['PENDING', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'] },
       },
       {
         $set: {
@@ -1631,7 +1830,7 @@ async function requestSettlementInfo({ settlementId, message, adminId }) {
   }
 
   const updated = await models.PartnerAdminSettlement.findOneAndUpdate(
-    { settlementId: String(settlementId), status: { $in: ['PENDING', 'INFO_REQUESTED'] } },
+    { settlementId: String(settlementId), status: { $in: ['PENDING', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'] } },
     {
       $set: {
         status: 'INFO_REQUESTED',
@@ -1663,12 +1862,13 @@ async function requestSettlementInfo({ settlementId, message, adminId }) {
   return updated;
 }
 
-async function createCommissionWaiverOrAdjustment({ partnerId, type, amount, reason, adminId, idempotencyKey }) {
+async function createCommissionWaiverOrAdjustment({ partnerId, type, amount, reason, reference, adminId, idempotencyKey }) {
   const models = getModels();
   const pid = String(partnerId || '').trim();
   const adjType = String(type || '').toUpperCase();
-  if (!['CREDIT', 'DEBIT', 'WAIVER', 'CORRECTION'].includes(adjType)) {
-    const err = new Error('Type must be CREDIT, DEBIT, WAIVER, or CORRECTION.');
+  const cleanRef = reference ? String(reference).trim() : null;
+  if (!['CREDIT', 'DEBIT', 'WAIVER', 'CORRECTION', 'MANUAL_ADD', 'MANUAL_SUBTRACT'].includes(adjType)) {
+    const err = new Error('Type must be CREDIT, DEBIT, WAIVER, CORRECTION, MANUAL_ADD, or MANUAL_SUBTRACT.');
     err.status = 400;
     throw err;
   }
@@ -1693,14 +1893,30 @@ async function createCommissionWaiverOrAdjustment({ partnerId, type, amount, rea
     if (existing) return existing;
   }
 
-  const account = await getOrCreatePartnerAccount(models, pid);
+  const rawAccount = await getOrCreatePartnerAccount(models, pid);
+  const { enrichedAccounts } = await computeAuthoritativePartnerLedgers(models, [rawAccount]);
+  const account = enrichedAccounts[0] || rawAccount;
   const beforeOutPaise = toPaise(account.outstandingCommission);
   const beforeNetPaise = toPaise(account.netEarnings);
   const beforeOut = fromPaise(beforeOutPaise);
   const beforeNet = fromPaise(beforeNetPaise);
 
-  // CREDIT and WAIVER reduce outstanding commission; DEBIT increases outstanding commission; CORRECTION reduces outstanding
-  const reducesOutstanding = adjType === 'CREDIT' || adjType === 'WAIVER' || adjType === 'CORRECTION';
+  if (adjType === 'MANUAL_SUBTRACT' && amtPaise > beforeOutPaise) {
+    const err = new Error(
+      `Subtract amount (₹${amt}) exceeds partner outstanding commission (₹${beforeOut}).`
+    );
+    err.status = 400;
+    err.code = 'AMOUNT_EXCEEDS_OUTSTANDING';
+    throw err;
+  }
+
+  // CREDIT, WAIVER, CORRECTION, and MANUAL_SUBTRACT reduce outstanding commission;
+  // DEBIT and MANUAL_ADD increase outstanding commission.
+  const reducesOutstanding =
+    adjType === 'CREDIT' ||
+    adjType === 'WAIVER' ||
+    adjType === 'CORRECTION' ||
+    adjType === 'MANUAL_SUBTRACT';
   const afterOutPaise = reducesOutstanding
     ? Math.max(0, beforeOutPaise - amtPaise)
     : beforeOutPaise + amtPaise;
@@ -1721,6 +1937,7 @@ async function createCommissionWaiverOrAdjustment({ partnerId, type, amount, rea
     amount: amt,
     currency: 'INR',
     reason: cleanReason,
+    reference: cleanRef,
     adminId: String(adminId),
     beforeOutstanding: beforeOut,
     afterOutstanding: afterOut,
@@ -1748,13 +1965,17 @@ async function createCommissionWaiverOrAdjustment({ partnerId, type, amount, rea
   await models.PartnerFinancialAccount.updateOne({ partnerId: pid }, { $inc: incOps, $set: setOps });
 
   const entryType =
-    adjType === 'WAIVER'
-      ? 'COMMISSION_WAIVER'
-      : adjType === 'CORRECTION'
-        ? 'COMMISSION_CORRECTION'
-        : adjType === 'CREDIT'
-          ? 'ADJUSTMENT_CREDIT'
-          : 'ADJUSTMENT_DEBIT';
+    adjType === 'MANUAL_ADD'
+      ? 'MANUAL_ADD'
+      : adjType === 'MANUAL_SUBTRACT'
+        ? 'MANUAL_SUBTRACT'
+        : adjType === 'WAIVER'
+          ? 'COMMISSION_WAIVER'
+          : adjType === 'CORRECTION'
+            ? 'COMMISSION_CORRECTION'
+            : adjType === 'CREDIT'
+              ? 'ADJUSTMENT_CREDIT'
+              : 'ADJUSTMENT_DEBIT';
 
   await models.FinancialLedger.create({
     ledgerId: genId('led'),
@@ -1767,10 +1988,10 @@ async function createCommissionWaiverOrAdjustment({ partnerId, type, amount, rea
     currency: 'INR',
     balanceBefore: beforeOut,
     balanceAfter: afterOut,
-    description: `Admin ${adjType}: ${cleanReason}`,
+    description: `Admin ${adjType}: ${cleanReason}${cleanRef ? ` (Ref: ${cleanRef})` : ''}`,
     actorId: String(adminId),
     actorRole: 'admin',
-    metadata: { beforeNetEarnings: beforeNet, afterNetEarnings: afterNet, type: adjType },
+    metadata: { beforeNetEarnings: beforeNet, afterNetEarnings: afterNet, type: adjType, reference: cleanRef },
   });
 
   await models.FinancialAuditLog.create({
@@ -1782,7 +2003,7 @@ async function createCommissionWaiverOrAdjustment({ partnerId, type, amount, rea
     amount: amt,
     beforeState: { outstandingCommission: beforeOut, netEarnings: beforeNet },
     afterState: { outstandingCommission: afterOut, netEarnings: afterNet },
-    metadata: { adjustmentId: adjustment.adjustmentId, reason: cleanReason },
+    metadata: { adjustmentId: adjustment.adjustmentId, reason: cleanReason, reference: cleanRef },
   });
 
   return adjustment;
@@ -1994,10 +2215,102 @@ async function getPartnerCommissionPaymentsAndHistory(partnerId, { page = 1, lim
   };
 }
 
+async function addSettlementComment({
+  settlementId,
+  authorId,
+  authorRole,
+  authorName = '',
+  message,
+  attachmentUrl = null,
+  requestMoreInfo = false,
+} = {}) {
+  const models = getModels();
+  const cleanMsg = String(message || '').trim();
+  if (!cleanMsg || cleanMsg.length < 3) {
+    const err = new Error('Comment message must be at least 3 characters.');
+    err.status = 400;
+    throw err;
+  }
+
+  const settlement = await models.PartnerAdminSettlement.findOne({ settlementId: String(settlementId) });
+  if (!settlement) {
+    const err = new Error('Commission payment claim not found.');
+    err.status = 404;
+    throw err;
+  }
+
+  if (authorRole === 'worker' && String(settlement.partnerId) !== String(authorId)) {
+    const err = new Error('You are not authorized to comment on this payment claim.');
+    err.status = 403;
+    throw err;
+  }
+
+  const cleanAttach = attachmentUrl ? String(attachmentUrl).trim() : null;
+  const comment = {
+    commentId: genId('cmt'),
+    authorId: String(authorId),
+    authorRole: authorRole === 'admin' ? 'admin' : 'worker',
+    authorName: String(authorName || '').trim() || (authorRole === 'admin' ? 'Admin' : 'Partner'),
+    message: cleanMsg.slice(0, 1000),
+    attachmentUrl: cleanAttach,
+    createdAt: new Date(),
+  };
+
+  if (!Array.isArray(settlement.comments)) settlement.comments = [];
+  settlement.comments.push(comment);
+  if (cleanAttach && !settlement.paymentProofUrl) {
+    settlement.paymentProofUrl = cleanAttach;
+  }
+  if (authorRole === 'admin' && requestMoreInfo && ['PENDING', 'INFO_REQUESTED', 'MORE_INFO_REQUIRED'].includes(settlement.status)) {
+    settlement.status = 'MORE_INFO_REQUIRED';
+    settlement.infoRequestMessage = cleanMsg.slice(0, 500);
+    settlement.reviewedBy = String(authorId);
+    settlement.reviewedAt = new Date();
+  }
+  await settlement.save();
+
+  await models.FinancialAuditLog.create({
+    auditId: genId('faud'),
+    action: 'SETTLEMENT_COMMENT_ADDED',
+    actorId: String(authorId),
+    actorRole: comment.authorRole,
+    partnerId: settlement.partnerId,
+    settlementId: settlement.settlementId,
+    amount: roundInr(settlement.amount),
+    afterState: { commentId: comment.commentId, status: settlement.status },
+  });
+
+  return {
+    settlement: settlement.toObject ? settlement.toObject() : settlement,
+    comment,
+  };
+}
+
+async function getSettlementComments({ settlementId, requesterId, requesterRole } = {}) {
+  const models = getModels();
+  const settlement = await models.PartnerAdminSettlement.findOne({ settlementId: String(settlementId) }).lean();
+  if (!settlement) {
+    const err = new Error('Commission payment claim not found.');
+    err.status = 404;
+    throw err;
+  }
+  if (requesterRole !== 'admin' && String(settlement.partnerId) !== String(requesterId)) {
+    const err = new Error('You are not authorized to view comments on this payment claim.');
+    err.status = 403;
+    throw err;
+  }
+  const comments = Array.isArray(settlement.comments)
+    ? [...settlement.comments].sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime())
+    : [];
+  return { settlement, comments };
+}
+
 module.exports = {
   roundInr,
   toPaise,
   fromPaise,
+  getIstDateBoundaries,
+  getPartnerPeriodEarnings,
   getActiveCommissionConfig,
   setCommissionConfig,
   enqueueCodCollectionEvent,
@@ -2016,6 +2329,8 @@ module.exports = {
   updateAdminUpiSettings,
   recordAdminCommissionPayment,
   requestSettlementInfo,
+  addSettlementComment,
+  getSettlementComments,
   createCommissionWaiverOrAdjustment,
   updatePartnerRestriction,
   evaluateOverdueCommissionHolds,

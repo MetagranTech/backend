@@ -9290,6 +9290,71 @@ app.post('/api/user/sound-settings', authRequired, async (req, res) => {
 });
 
 // 1.4 Dedicated Worker Profile (Authenticated & Fully Isolated)
+async function computeWorkerPeriodEarningsWithFinance(workerUser, completedBookings = []) {
+  try {
+    await connectFinanceDb();
+    const candidates = [workerUser.customId, workerUser._id?.toString()].filter(Boolean);
+    const { getFinanceConnection } = require('./src/financeDb');
+    const { getFinanceModels } = require('./src/models/financeModels');
+    const { PartnerFinancialAccount } = getFinanceModels(getFinanceConnection());
+    const acc = await PartnerFinancialAccount.findOne({ partnerId: { $in: candidates } })
+      .select('partnerId')
+      .lean();
+    const partnerFinanceId = acc?.partnerId || workerUser.customId || workerUser._id?.toString();
+    const period = await financeService.getPartnerPeriodEarnings(partnerFinanceId);
+    if (period.completedCount > 0 || completedBookings.length === 0) {
+      return period;
+    }
+  } catch (err) {
+    console.warn('[Worker Period Earnings] Finance DB lookup fallback:', err.message);
+  }
+
+  // Fallback using IST boundaries + active commission rate (never hardcoded 0.8!)
+  const { startOfToday, startOfWeek, startOfMonth } = financeService.getIstDateBoundaries();
+  let ratePercent = 0;
+  try {
+    const policy = await financeService.getActiveCommissionConfig();
+    ratePercent = Number(policy?.ratePercent || 0);
+  } catch {}
+
+  let todayPaise = 0;
+  let weekPaise = 0;
+  let monthPaise = 0;
+  let totalNetPaise = 0;
+  let totalGrossPaise = 0;
+  let totalCommPaise = 0;
+  let todayCompletedCount = 0;
+
+  for (const b of completedBookings) {
+    const gross = Number(b.codConfirmedAmount || b.priceNum || 0);
+    const grossP = financeService.toPaise(gross);
+    const commP = Math.round((grossP * ratePercent) / 100);
+    const netP = Math.max(0, grossP - commP);
+    totalGrossPaise += grossP;
+    totalCommPaise += commP;
+    totalNetPaise += netP;
+
+    const dateToCheck = b.finishedAt ? new Date(b.finishedAt) : (b.codCollectedAt ? new Date(b.codCollectedAt) : (b.updatedAt ? new Date(b.updatedAt) : new Date(b.createdAt)));
+    if (dateToCheck >= startOfToday) {
+      todayPaise += netP;
+      todayCompletedCount++;
+    }
+    if (dateToCheck >= startOfWeek) weekPaise += netP;
+    if (dateToCheck >= startOfMonth) monthPaise += netP;
+  }
+
+  return {
+    todayEarnings: financeService.fromPaise(todayPaise),
+    weekEarnings: financeService.fromPaise(weekPaise),
+    monthEarnings: financeService.fromPaise(monthPaise),
+    totalEarnings: financeService.fromPaise(totalNetPaise),
+    totalGrossEarnings: financeService.fromPaise(totalGrossPaise),
+    totalCommissionGenerated: financeService.fromPaise(totalCommPaise),
+    todayCompletedCount,
+    completedCount: completedBookings.length,
+  };
+}
+
 app.get('/api/worker/profile', authRequired, requireRoles('worker', 'admin'), async (req, res) => {
   try {
     const workerUser = await findUserByIdOrIdentifier(req.auth.sub);
@@ -9301,30 +9366,13 @@ app.get('/api/worker/profile', authRequired, requireRoles('worker', 'admin'), as
     const assignedBookings = await Booking.find(workerQuery).sort({ createdAt: -1 });
 
     const completedBookings = assignedBookings.filter(b => isCanonicalCompletedStatus(b.status));
-
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const dayOfWeek = now.getDay() || 7;
-    const startOfWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek + 1);
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-
-    let todayEarnings = 0;
-    let weekEarnings = 0;
-    let monthEarnings = 0;
-    let totalEarnings = 0;
-    let todayCompletedCount = 0;
-
-    for (const b of completedBookings) {
-      const payout = Math.round((b.priceNum || 500) * 0.8);
-      totalEarnings += payout;
-      const dateToCheck = b.finishedAt ? new Date(b.finishedAt) : (b.updatedAt ? new Date(b.updatedAt) : new Date(b.createdAt));
-      if (dateToCheck >= startOfToday) {
-        todayEarnings += payout;
-        todayCompletedCount++;
-      }
-      if (dateToCheck >= startOfWeek) weekEarnings += payout;
-      if (dateToCheck >= startOfMonth) monthEarnings += payout;
-    }
+    const {
+      todayEarnings,
+      weekEarnings,
+      monthEarnings,
+      totalEarnings,
+      todayCompletedCount,
+    } = await computeWorkerPeriodEarningsWithFinance(workerUser, completedBookings);
 
     const ratedBookings = assignedBookings.filter(b => b.rating && Number(b.rating) > 0);
     const ratingCount = ratedBookings.length;
@@ -9454,30 +9502,15 @@ app.get('/api/worker/dashboard', authRequired, requireRoles('worker'), async (re
   const activeJobs = jobs.filter(j => j.isAssigned && !['Completed', 'CANCELLED'].includes(j.status));
   const completedJobs = jobs.filter(j => j.isAssigned && j.status === 'Completed');
 
-  // Dynamic metrics calculation from actual completed bookings
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const dayOfWeek = now.getDay() || 7; // Monday = 1
-  const startOfWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek + 1);
-  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-
+  // Dynamic metrics calculation from authoritative Finance DB / completed bookings (IST)
   const completedBookings = assignedBookings.filter(b => isCanonicalCompletedStatus(b.status));
-
-  let todayEarnings = 0;
-  let weekEarnings = 0;
-  let monthEarnings = 0;
-  let todayCompletedCount = 0;
-
-  for (const b of completedBookings) {
-    const payout = Math.round((b.priceNum || 500) * 0.8);
-    const dateToCheck = b.finishedAt ? new Date(b.finishedAt) : (b.updatedAt ? new Date(b.updatedAt) : new Date(b.createdAt));
-    if (dateToCheck >= startOfToday) {
-      todayEarnings += payout;
-      todayCompletedCount++;
-    }
-    if (dateToCheck >= startOfWeek) weekEarnings += payout;
-    if (dateToCheck >= startOfMonth) monthEarnings += payout;
-  }
+  const {
+    todayEarnings,
+    weekEarnings,
+    monthEarnings,
+    totalEarnings,
+    todayCompletedCount,
+  } = await computeWorkerPeriodEarningsWithFinance(workerUser, completedBookings);
 
   // Real ratings from database reviews/bookings
   const ratedBookings = assignedBookings.filter(b => b.rating && Number(b.rating) > 0);
@@ -9502,6 +9535,7 @@ app.get('/api/worker/dashboard', authRequired, requireRoles('worker'), async (re
       todayEarnings: todayEarnings,
       weekEarnings: weekEarnings,
       monthEarnings: monthEarnings,
+      totalEarnings: totalEarnings,
       completedJobsCount: completedBookings.length,
       todayCompletedCount,
       firstVisitResolutionRate: performance.firstVisitResolutionRate,
@@ -9631,6 +9665,14 @@ app.get('/api/worker/jobs/:id', authRequired, requireRoles('worker'), async (req
 // 5. Worker Accept Job (Atomic Concurrency Protection via transitionBooking)
 app.post('/api/worker/jobs/:id/accept', authRequired, requireRoles('worker'), async (req, res) => {
   try {
+    const workerUser = await findUserByIdOrIdentifier(req.auth.sub).catch(() => null);
+    if (workerUser && workerUser.status === 'banned') {
+      return res.status(403).json({
+        error: workerUser.banReason || 'Your account has been banned from accepting new jobs.',
+        code: 'ACCOUNT_BANNED',
+        banReason: workerUser.banReason || null,
+      });
+    }
     try {
       await connectFinanceDb();
       const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
@@ -11475,11 +11517,11 @@ const financeRoute = operation => async (req, res) => {
   }
 };
 
-async function enrichAccountsWithWorkerMetadata(accounts = []) {
+async function enrichAccountsWithWorkerMetadata(accounts = [], defaultRatePercent = null) {
   if (!Array.isArray(accounts) || accounts.length === 0) return accounts;
   try {
-    const workers = await User.find({ role: { $in: ['worker', 'partner'] } })
-      .select('_id customId name employeeId')
+    const workers = await User.find({ role: { $in: CANONICAL_WORKER_ROLES } })
+      .select('_id customId name employeeId phone status banReason')
       .lean();
     const byId = new Map();
     for (const w of workers) {
@@ -11488,10 +11530,18 @@ async function enrichAccountsWithWorkerMetadata(accounts = []) {
     }
     return accounts.map(acc => {
       const w = byId.get(String(acc.partnerId));
+      const totalCollections = Number(
+        ((Number(acc.totalCodCollected) || 0) + (Number(acc.totalCustomerOnlinePayments) || 0)).toFixed(2)
+      );
       return {
         ...acc,
         partnerName: acc.partnerName || w?.name || '',
         employeeId: acc.employeeId || w?.employeeId || '',
+        phone: acc.phone || w?.phone || '',
+        accountStatus: w?.status || 'active',
+        banReason: w?.banReason || null,
+        totalCustomerCollections: totalCollections,
+        commissionRatePercent: acc.commissionRatePercent ?? defaultRatePercent,
       };
     });
   } catch {
@@ -11501,12 +11551,123 @@ async function enrichAccountsWithWorkerMetadata(accounts = []) {
 
 app.get('/api/admin/finance/overview', authRequired, requireRoles('admin'), financeRoute(async () => {
   const result = await financeService.getAdminFinanceOverview();
-  result.partnerAccounts = await enrichAccountsWithWorkerMetadata(result.partnerAccounts);
+  const ratePct = result?.commissionConfig?.ratePercent ?? null;
+  result.partnerAccounts = await enrichAccountsWithWorkerMetadata(result.partnerAccounts, ratePct);
   return result;
 }));
-app.get('/api/admin/finance/partners/:partnerId', authRequired, requireRoles('admin'), financeRoute(async req =>
-  financeService.getAdminPartnerAccount(req.params.partnerId)
-));
+
+app.get('/api/admin/finance/partners', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const search = String(req.query.search || '').trim();
+  const filter = String(req.query.filter || 'ALL').toUpperCase();
+  const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '25'), 10) || 25));
+
+  const [overview, workers] = await Promise.all([
+    financeService.getAdminFinanceOverview(),
+    User.find({ role: { $in: CANONICAL_WORKER_ROLES } })
+      .select('_id customId name employeeId phone status banReason')
+      .lean(),
+  ]);
+
+  const ratePct = overview?.commissionConfig?.ratePercent ?? null;
+  const enriched = await enrichAccountsWithWorkerMetadata(overview.partnerAccounts || [], ratePct);
+  const byPartnerId = new Map();
+  for (const acc of enriched) {
+    byPartnerId.set(String(acc.partnerId), acc);
+  }
+
+  // Merge workers who do not yet have a PartnerFinancialAccount row so real backend search finds all partners
+  const merged = [...enriched];
+  for (const w of workers) {
+    const pid = String(w.customId || w._id);
+    if (byPartnerId.has(pid) || byPartnerId.has(String(w._id))) continue;
+    merged.push({
+      partnerId: pid,
+      partnerName: w.name || '',
+      employeeId: w.employeeId || '',
+      phone: w.phone || '',
+      accountStatus: w.status || 'active',
+      banReason: w.banReason || null,
+      totalCodCollected: 0,
+      totalCustomerOnlinePayments: 0,
+      totalCustomerCollections: 0,
+      grossEarnings: 0,
+      netEarnings: 0,
+      commissionRatePercent: ratePct,
+      commissionGenerated: 0,
+      commissionPaid: 0,
+      outstandingCommission: 0,
+      pendingClaimsCount: 0,
+      pendingClaimsAmount: 0,
+      restrictionStatus: 'ACTIVE',
+      restrictionReason: null,
+    });
+  }
+
+  const qLower = search.toLowerCase();
+  const filtered = merged.filter(p => {
+    if (filter === 'OUTSTANDING' && !(Number(p.outstandingCommission) > 0)) return false;
+    if (filter === 'PAID' && !(Number(p.commissionPaid) > 0 && Number(p.outstandingCommission) <= 0)) return false;
+    if (filter === 'PENDING_VERIFICATION' && !(Number(p.pendingClaimsCount) > 0)) return false;
+    if (filter === 'ON_HOLD' && p.restrictionStatus !== 'COMMISSION_PAYMENT_HOLD') return false;
+    if (filter === 'BANNED' && p.accountStatus !== 'banned') return false;
+    if (!qLower) return true;
+    return (
+      String(p.partnerName || '').toLowerCase().includes(qLower) ||
+      String(p.partnerId || '').toLowerCase().includes(qLower) ||
+      String(p.employeeId || '').toLowerCase().includes(qLower) ||
+      String(p.phone || '').toLowerCase().includes(qLower)
+    );
+  });
+
+  const total = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const start = (page - 1) * limit;
+  return {
+    partners: filtered.slice(start, start + limit),
+    total,
+    page,
+    limit,
+    totalPages,
+    commissionConfig: overview.commissionConfig,
+  };
+}));
+
+app.get('/api/admin/finance/partners/:partnerId', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const detail = await financeService.getAdminPartnerAccount(req.params.partnerId);
+  const workerUser = await findUserByIdOrIdentifier(req.params.partnerId).catch(() => null);
+  const bookingIds = Array.from(
+    new Set((detail.earnings || []).map(e => String(e.bookingId || '')).filter(Boolean))
+  );
+  const bookings = bookingIds.length
+    ? await Booking.find({ customId: { $in: bookingIds } })
+        .select('customId customerName paymentMethod status date time')
+        .lean()
+    : [];
+  const bookingById = new Map(bookings.map(b => [String(b.customId), b]));
+  const enrichedEarnings = (detail.earnings || []).map(e => {
+    const b = bookingById.get(String(e.bookingId));
+    return {
+      ...e,
+      customerName: e.customerName || b?.customerName || null,
+      paymentMethod: e.paymentMethod || b?.paymentMethod || 'COD',
+    };
+  });
+  return {
+    ...detail,
+    earnings: enrichedEarnings,
+    partnerMeta: {
+      partnerId: req.params.partnerId,
+      partnerName: detail.account?.partnerName || workerUser?.name || '',
+      employeeId: workerUser?.employeeId || '',
+      phone: workerUser?.phone || '',
+      accountStatus: workerUser?.status || 'active',
+      banReason: workerUser?.banReason || null,
+      restrictionStatus: detail.account?.restrictionStatus || 'ACTIVE',
+      restrictionReason: detail.account?.restrictionReason || null,
+    },
+  };
+}));
 app.get('/api/admin/finance/settlements', authRequired, requireRoles('admin'), financeRoute(async req => {
   const overview = await financeService.getAdminFinanceOverview();
   const status = String(req.query.status || 'PENDING').toUpperCase();
@@ -11546,8 +11707,10 @@ app.post('/api/admin/finance/settlements/:settlementId/review', authRequired, re
     action: req.body?.action,
     adminId: req.auth.sub,
     reason: req.body?.reason,
+    partnerId: req.body?.partnerId,
+    idempotent: Boolean(req.body?.idempotent),
   });
-  if (settlement?.partnerId) {
+  if (settlement?.partnerId && !settlement?.alreadyConfirmed) {
     const approved = String(req.body?.action || '').toUpperCase() === 'APPROVE';
     await notifyPartnerFinanceUpdate(
       settlement.partnerId,
@@ -11558,7 +11721,52 @@ app.post('/api/admin/finance/settlements/:settlementId/review', authRequired, re
       { settlementId: settlement.settlementId, status: settlement.status }
     );
   }
-  return { settlement };
+  return {
+    settlement,
+    alreadyConfirmed: Boolean(settlement?.alreadyConfirmed),
+    cleanupWarning: settlement?.cleanupWarning || null,
+  };
+}));
+
+app.post('/api/admin/finance/partners/:partnerId/settlements/:settlementId/confirm', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const settlement = await financeService.reviewSettlement(req.params.settlementId, {
+    action: 'APPROVE',
+    adminId: req.auth.sub,
+    partnerId: req.params.partnerId,
+    idempotent: true,
+  });
+  if (settlement?.partnerId && !settlement?.alreadyConfirmed) {
+    await notifyPartnerFinanceUpdate(
+      settlement.partnerId,
+      'Commission Payment Verified',
+      `Admin verified your payment of ₹${settlement.verifiedAmount || settlement.amount} (UTR: ${settlement.utrReference}).`,
+      { settlementId: settlement.settlementId, status: settlement.status }
+    );
+  }
+  return {
+    success: true,
+    settlement,
+    alreadyConfirmed: Boolean(settlement?.alreadyConfirmed),
+    cleanupWarning: settlement?.cleanupWarning || null,
+  };
+}));
+
+app.post('/api/admin/finance/partners/:partnerId/settlements/:settlementId/reject', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const settlement = await financeService.reviewSettlement(req.params.settlementId, {
+    action: 'REJECT',
+    adminId: req.auth.sub,
+    reason: req.body?.reason,
+    partnerId: req.params.partnerId,
+  });
+  if (settlement?.partnerId) {
+    await notifyPartnerFinanceUpdate(
+      settlement.partnerId,
+      'Commission Claim Rejected',
+      `Your payment claim (${settlement.utrReference}) was rejected: ${settlement.rejectionReason || 'Check details'}`,
+      { settlementId: settlement.settlementId, status: settlement.status }
+    );
+  }
+  return { success: true, settlement };
 }));
 app.get('/api/admin/finance/commission', authRequired, requireRoles('admin'), financeRoute(async () => ({
   commission: await financeService.getActiveCommissionConfig(new Date(), { bootstrap: false }),
@@ -11569,12 +11777,24 @@ app.post('/api/admin/finance/commission', authRequired, requireRoles('admin'), f
     adminId: req.auth.sub,
   }),
 })));
-app.post('/api/admin/finance/adjustments', authRequired, requireRoles('admin'), financeRoute(async req => ({
-  adjustment: await financeService.createAdminAdjustment({
-    ...req.body,
+app.post('/api/admin/finance/adjustments', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const adjustment = await financeService.createCommissionWaiverOrAdjustment({
+    partnerId: req.body?.partnerId,
+    type: req.body?.type,
+    amount: req.body?.amount,
+    reason: req.body?.reason,
+    reference: req.body?.reference,
     adminId: req.auth.sub,
-  }),
-})));
+    idempotencyKey: req.body?.idempotencyKey,
+  });
+  await notifyPartnerFinanceUpdate(
+    adjustment.partnerId,
+    `Finance ${adjustment.type} Applied`,
+    `Admin recorded a ${adjustment.type} of ₹${adjustment.amount}: ${adjustment.reason}.`,
+    { adjustmentId: adjustment.adjustmentId }
+  );
+  return { success: true, adjustment };
+}));
 app.post('/api/admin/finance/reconcile', authRequired, requireRoles('admin'), financeRoute(async () => ({
   result: await financeService.reconcileFinanceDatabase({ BookingModel: Booking, PaymentModel: Payment }),
 })));
@@ -11706,6 +11926,92 @@ app.post('/api/partner/finance/settlements', authRequired, requireRoles('worker'
   return { success: true, settlement };
 }));
 
+app.get('/api/partner/finance/settlements/:settlementId/comments', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
+  const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+  const result = await financeService.getSettlementComments({
+    settlementId: req.params.settlementId,
+    requesterId: partnerId,
+    requesterRole: 'worker',
+  });
+  return { success: true, ...result };
+}));
+
+app.post('/api/partner/finance/settlements/:settlementId/comments', authRequired, requireRoles('worker', 'partner'), financeRoute(async req => {
+  const partnerId = await resolveAuthenticatedPartnerFinanceId(req);
+  const workerUser = await findUserByIdOrIdentifier(String(req.auth?.sub || '')).catch(() => null);
+  const partnerName = workerUser?.name || req.auth?.name || partnerId;
+  const result = await financeService.addSettlementComment({
+    settlementId: req.params.settlementId,
+    authorId: partnerId,
+    authorRole: 'worker',
+    authorName: partnerName,
+    message: req.body?.message,
+    attachmentUrl: req.body?.attachmentUrl,
+  });
+
+  try {
+    broadcastToAdmins({
+      type: 'COMMISSION_CLAIM_COMMENT',
+      settlementId: result.settlement.settlementId,
+      partnerId,
+      partnerName,
+      comment: result.comment,
+    });
+    const admins = await User.find({ role: 'admin' }).select('_id customId').lean();
+    const seen = new Set();
+    for (const adm of admins) {
+      const targetId = adm.customId || String(adm._id);
+      if (!targetId || seen.has(targetId)) continue;
+      seen.add(targetId);
+      await createAndDispatchNotification({
+        recipientId: targetId,
+        eventId: `evt_comm_cmt_${result.comment.commentId}_${targetId}`,
+        type: 'COMMISSION_CLAIM_COMMENT',
+        priority: 'IMPORTANT',
+        title: `Partner Payment Comment (UTR: ${result.settlement.utrReference})`,
+        body: `${partnerName}: ${result.comment.message}`,
+        data: {
+          settlementId: result.settlement.settlementId,
+          partnerId,
+          commentId: result.comment.commentId,
+        },
+      }).catch(() => {});
+    }
+  } catch {}
+
+  return { success: true, ...result };
+}));
+
+app.get('/api/admin/finance/settlements/:settlementId/comments', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const result = await financeService.getSettlementComments({
+    settlementId: req.params.settlementId,
+    requesterId: String(req.auth.sub),
+    requesterRole: 'admin',
+  });
+  return { success: true, ...result };
+}));
+
+app.post('/api/admin/finance/settlements/:settlementId/comments', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const adminUser = await findUserByIdOrIdentifier(String(req.auth?.sub || '')).catch(() => null);
+  const adminName = adminUser?.name || req.auth?.name || 'Admin';
+  const result = await financeService.addSettlementComment({
+    settlementId: req.params.settlementId,
+    authorId: String(req.auth.sub),
+    authorRole: 'admin',
+    authorName: adminName,
+    message: req.body?.message,
+    attachmentUrl: req.body?.attachmentUrl,
+    requestMoreInfo: Boolean(req.body?.requestMoreInfo),
+  });
+  await notifyPartnerFinanceUpdate(
+    result.settlement.partnerId,
+    'Admin Replied on Payment Claim',
+    `Admin reply (UTR ${result.settlement.utrReference}): ${result.comment.message}`,
+    { settlementId: result.settlement.settlementId, status: result.settlement.status }
+  );
+  return { success: true, ...result };
+}));
+
 app.post('/api/partner/finance/commission/payment-order', authRequired, requireRoles('worker', 'partner'), (req, res) => {
   return res.status(410).json({
     error: 'Online Razorpay commission payments have been permanently removed. Please pay via Manual Admin UPI.',
@@ -11831,6 +12137,7 @@ app.post('/api/admin/finance/commission-waiver', authRequired, requireRoles('adm
     type: req.body?.type || 'WAIVER',
     amount: req.body?.amount,
     reason: req.body?.reason,
+    reference: req.body?.reference,
     adminId: req.auth.sub,
     idempotencyKey: req.body?.idempotencyKey,
   });
@@ -11841,6 +12148,62 @@ app.post('/api/admin/finance/commission-waiver', authRequired, requireRoles('adm
     { adjustmentId: adjustment.adjustmentId }
   );
   return { success: true, adjustment };
+}));
+
+app.post('/api/admin/finance/partners/:partnerId/ban', authRequired, requireRoles('admin'), financeRoute(async req => {
+  const action = String(req.body?.action || '').toUpperCase();
+  const reason = String(req.body?.reason || '').trim();
+  if (!['BAN', 'UNBAN'].includes(action)) {
+    const err = new Error('Action must be BAN or UNBAN.');
+    err.status = 400;
+    throw err;
+  }
+  if (action === 'BAN' && reason.length < 4) {
+    const err = new Error('A ban reason (at least 4 characters) is required.');
+    err.status = 400;
+    throw err;
+  }
+  const user = await findUserByIdOrIdentifier(req.params.partnerId);
+  if (!user || !isWorkerRole(user.role)) {
+    const err = new Error('Partner not found.');
+    err.status = 404;
+    throw err;
+  }
+  const previousStatus = user.status;
+  user.status = action === 'BAN' ? 'banned' : 'active';
+  user.banReason = action === 'BAN' ? reason : null;
+  user.bannedAt = action === 'BAN' ? new Date() : null;
+  user.bannedBy = action === 'BAN' ? String(req.auth.sub) : null;
+  await user.save();
+  userLookupCache.clear();
+
+  await logFinancialAudit(
+    action === 'BAN' ? 'ADMIN_PARTNER_BAN' : 'ADMIN_PARTNER_UNBAN',
+    user.customId || user._id.toString(),
+    req.auth.sub,
+    'admin',
+    0,
+    { previousStatus, newStatus: user.status, reason: user.banReason || reason || 'Admin unban' }
+  );
+
+  await notifyPartnerFinanceUpdate(
+    user.customId || user._id.toString(),
+    action === 'BAN' ? 'Partner Account Banned' : 'Partner Account Unbanned',
+    action === 'BAN'
+      ? `Your partner account has been banned from accepting new jobs: ${reason}`
+      : 'Admin has unbanned your partner account. You can accept jobs again.',
+    { accountStatus: user.status, banReason: user.banReason }
+  );
+
+  return {
+    success: true,
+    partner: {
+      partnerId: user.customId || user._id.toString(),
+      accountStatus: user.status,
+      banReason: user.banReason,
+      bannedAt: user.bannedAt,
+    },
+  };
 }));
 
 app.post('/api/admin/finance/partners/:partnerId/restriction', authRequired, requireRoles('admin'), financeRoute(async req => {

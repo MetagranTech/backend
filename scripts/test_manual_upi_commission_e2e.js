@@ -144,8 +144,8 @@ async function run() {
   });
   await models.PartnerCommissionPayment.create({
     transactionId: `commpay_hist_${ts}`,
-    partnerId: partnerA.customId,
-    partnerName: partnerA.name,
+    partnerId: `HIST_WRK_${ts}`,
+    partnerName: 'Historical Partner',
     razorpayOrderId: `order_comm_hist_${ts}`,
     razorpayPaymentId: `pay_comm_hist_${ts}`,
     amountPaise: 10000,
@@ -215,7 +215,34 @@ async function run() {
   await financeService.setCommissionConfig({ ratePercent: 20, adminId: admin.customId, reason: 'Update to 20%' });
 
   const sumA1 = await request('GET', '/api/partner/finance/summary', partnerAToken);
-  check('4. Partner summary shows ₹343.80 outstanding & 20% current rate while historical earning stays 15%', sumA1.status === 200 && sumA1.data?.outstandingCommission === 343.8 && sumA1.data?.currentCommissionRatePercent === 20);
+  check(
+    '4. Partner summary shows ₹343.80 outstanding, ₹1948.20 netEarnings & 20% current rate while historical earning stays 15%',
+    sumA1.status === 200 &&
+      sumA1.data?.outstandingCommission === 343.8 &&
+      sumA1.data?.netEarnings === 1948.2 &&
+      sumA1.data?.currentCommissionRatePercent === 20,
+    JSON.stringify(sumA1.data)
+  );
+
+  // 4b. Profile & Dashboard IST period totals match PartnerEarning netEarnings (₹1948.20, NOT hardcoded * 0.8 = ₹1834)
+  const [profA, dashA] = await Promise.all([
+    request('GET', '/api/worker/profile', partnerAToken),
+    request('GET', '/api/worker/dashboard', partnerAToken),
+  ]);
+  check(
+    '4b. Worker Profile & Dashboard IST period earnings match PartnerEarning netEarnings (₹1948.20)',
+    profA.status === 200 &&
+      dashA.status === 200 &&
+      profA.data?.profile?.totalEarnings === 1948.2 &&
+      profA.data?.profile?.todayEarnings === 1948.2 &&
+      profA.data?.profile?.weekEarnings === 1948.2 &&
+      profA.data?.profile?.monthEarnings === 1948.2 &&
+      dashA.data?.profile?.totalEarnings === 1948.2 &&
+      dashA.data?.profile?.todayEarnings === 1948.2 &&
+      dashA.data?.profile?.weekEarnings === 1948.2 &&
+      dashA.data?.profile?.monthEarnings === 1948.2,
+    JSON.stringify({ prof: profA.data?.profile, dash: dashA.data?.profile })
+  );
 
   // 5. Partner submits UTR claim — balance MUST NOT reduce yet!
   const claimRes = await request('POST', '/api/partner/finance/settlements', partnerAToken, {
@@ -235,8 +262,35 @@ async function run() {
   });
   check('5b. Duplicate UTR claim rejected (409 DUPLICATE_UTR)', dupClaim.status === 409 && dupClaim.data?.code === 'DUPLICATE_UTR');
 
-  // 6. Admin verifies ₹100 claim -> outstanding becomes ₹243.80; duplicate review rejected
+  // 6. Partner & Admin payment claim comment thread without altering balance, then Admin verifies ₹100 claim -> outstanding becomes ₹243.80
   const settlementId1 = claimRes.data.settlement.settlementId;
+  const partnerCommentRes = await request(
+    'POST',
+    `/api/partner/finance/settlements/${settlementId1}/comments`,
+    partnerAToken,
+    { message: 'Paid via GPay from primary bank account' }
+  );
+  const adminCommentRes = await request(
+    'POST',
+    `/api/admin/finance/settlements/${settlementId1}/comments`,
+    adminToken,
+    { message: 'Checking bank statement now, please confirm last 4 digits', requestMoreInfo: true }
+  );
+  const partnerHistAfterComments = await request('GET', '/api/partner/finance/history?page=1&limit=10', partnerAToken);
+  const commentedSettlement = (partnerHistAfterComments.data?.settlements || []).find(s => s.settlementId === settlementId1);
+  const sumAfterComments = await request('GET', '/api/partner/finance/summary', partnerAToken);
+  check(
+    '5c. Partner & Admin settlement comments persist, set MORE_INFO_REQUIRED, and do NOT alter balance',
+    partnerCommentRes.status === 200 &&
+      adminCommentRes.status === 200 &&
+      adminCommentRes.data?.settlement?.status === 'MORE_INFO_REQUIRED' &&
+      (commentedSettlement?.comments?.length || 0) === 2 &&
+      ['partner', 'worker'].includes(commentedSettlement?.comments?.[0]?.authorRole) &&
+      commentedSettlement?.comments?.[1]?.authorRole === 'admin' &&
+      sumAfterComments.data?.outstandingCommission === 343.8,
+    JSON.stringify({ commentedSettlement, sumAfterComments: sumAfterComments.data?.outstandingCommission })
+  );
+
   const approve1 = await request('POST', `/api/admin/finance/settlements/${settlementId1}/review`, adminToken, { action: 'APPROVE' });
   const sumAfterApp1 = await request('GET', '/api/partner/finance/summary', partnerAToken);
   check('6a. Admin approval reduces outstanding from ₹343.80 to ₹243.80', approve1.status === 200 && sumAfterApp1.data?.outstandingCommission === 243.8);
@@ -343,6 +397,153 @@ async function run() {
       ovRes.data?.overview?.totalOutstandingCommission === 82.2 &&
       (ovRes.data?.reconciliation?.warnings?.length || 0) >= 1,
     JSON.stringify({ ov: ovRes.data?.overview, rec: ovRes.data?.reconciliation })
+  );
+
+  // 13. Real backend Partner Search by Name, Employee ID, Partner ID & RBAC rejection
+  const [searchByName, searchByEmp, searchById, unauthSearch] = await Promise.all([
+    request('GET', '/api/admin/finance/partners?search=Partner%20One', adminToken),
+    request('GET', '/api/admin/finance/partners?search=801', adminToken),
+    request('GET', `/api/admin/finance/partners?search=${encodeURIComponent(partnerA.customId)}`, adminToken),
+    request('GET', '/api/admin/finance/partners?search=Partner', partnerAToken),
+  ]);
+  check(
+    '13. Backend partner search works by Name, Employee ID, Partner ID & enforces Admin RBAC',
+    searchByName.status === 200 &&
+      searchByName.data?.partners?.some(p => p.partnerId === partnerA.customId) &&
+      searchByEmp.data?.partners?.some(p => p.partnerId === partnerA.customId) &&
+      searchById.data?.partners?.some(p => p.partnerId === partnerA.customId) &&
+      unauthSearch.status === 403
+  );
+
+  // 14. Partner 3-tab history detail (earnings, ledger, settlements)
+  const detailA = await request('GET', `/api/admin/finance/partners/${encodeURIComponent(partnerA.customId)}`, adminToken);
+  check(
+    '14. Partner history endpoint returns earnings, ledger, settlements & partnerMeta',
+    detailA.status === 200 &&
+      (detailA.data?.earnings?.length || 0) >= 1 &&
+      (detailA.data?.ledger?.length || 0) >= 1 &&
+      (detailA.data?.settlements?.length || 0) >= 1 &&
+      detailA.data?.partnerMeta?.employeeId === '801'
+  );
+
+  // 15. Re-enable UPI, Partner B submits claim, Admin rejects claim (balance unchanged at ₹82.20)
+  await request('PUT', '/api/admin/finance/upi-settings', adminToken, {
+    upiId: 'homestepin.new@okicici',
+    payeeName: 'HomeStepIn Official',
+    isEnabled: true,
+    changeReason: 'Re-enabled UPI',
+  });
+  const claimB = await request('POST', '/api/partner/finance/settlements', partnerBToken, {
+    amount: 50,
+    paymentMethod: 'GPAY',
+    utrReference: `UTR_REJ_${ts}`,
+    notes: 'Testing rejection flow',
+  });
+  const rejectB = await request('POST', `/api/admin/finance/settlements/${claimB.data?.settlement?.settlementId}/review`, adminToken, {
+    action: 'REJECT',
+    reason: 'UTR not found in bank statement',
+  });
+  const sumBRej = await request('GET', '/api/partner/finance/summary', partnerBToken);
+  check(
+    '15. Admin rejects invalid payment claim and Partner B balance remains ₹82.20',
+    rejectB.status === 200 &&
+      rejectB.data?.settlement?.status === 'REJECTED' &&
+      sumBRej.data?.outstandingCommission === 82.2
+  );
+
+  // 16. Add (CREDIT with reference) & Subtract (DEBIT with reference) adjustments
+  const addAdj = await request('POST', '/api/admin/finance/adjustments', adminToken, {
+    partnerId: partnerB.customId,
+    type: 'CREDIT',
+    amount: 10,
+    reason: 'Customer fee credit',
+    reference: `REF_ADD_${ts}`,
+  });
+  const subAdj = await request('POST', '/api/admin/finance/adjustments', adminToken, {
+    partnerId: partnerB.customId,
+    type: 'DEBIT',
+    amount: 5,
+    reason: 'Late cancellation debit',
+    reference: `REF_SUB_${ts}`,
+  });
+  const sumBAfterAdj = await request('GET', '/api/partner/finance/summary', partnerBToken);
+  check(
+    '16. Add (CREDIT) & Subtract (DEBIT) with reference update Partner B balance from ₹82.20 to ₹77.20',
+    addAdj.status === 200 &&
+      subAdj.status === 200 &&
+      addAdj.data?.adjustment?.reference === `REF_ADD_${ts}` &&
+      subAdj.data?.adjustment?.reference === `REF_SUB_${ts}` &&
+      sumBAfterAdj.data?.outstandingCommission === 77.2
+  );
+
+  // 17. Ban & Unban Partner (blocks job accept, preserves finance summary/login, restores on unban)
+  const banRes = await request('POST', `/api/admin/finance/partners/${encodeURIComponent(partnerB.customId)}/ban`, adminToken, {
+    action: 'BAN',
+    reason: 'Repeated policy violation',
+  });
+  const bannedAccept = await request('POST', `/api/worker/jobs/BK_NONEXISTENT_${ts}/accept`, partnerBToken, {});
+  const bannedSum = await request('GET', '/api/partner/finance/summary', partnerBToken);
+  const unbanRes = await request('POST', `/api/admin/finance/partners/${encodeURIComponent(partnerB.customId)}/ban`, adminToken, {
+    action: 'UNBAN',
+    reason: 'Cleared after review',
+  });
+  check(
+    '17. Ban prevents job acceptance (403 ACCOUNT_BANNED) while preserving finance access; Unban restores active status',
+    banRes.status === 200 &&
+      banRes.data?.partner?.accountStatus === 'banned' &&
+      bannedAccept.status === 403 &&
+      bannedAccept.data?.code === 'ACCOUNT_BANNED' &&
+      bannedSum.status === 200 &&
+      unbanRes.status === 200 &&
+      unbanRes.data?.partner?.accountStatus === 'active',
+    JSON.stringify({ ban: banRes.data, accept: bannedAccept.data, unban: unbanRes.data })
+  );
+
+  // 18. Partner list filters (ALL, OUTSTANDING, PAID) & CANONICAL_WORKER_ROLES inclusion
+  const partnerCap = await User.create({
+    customId: `WRK_CAP_${ts}`,
+    employeeId: '899',
+    phone: '+919876599899',
+    name: 'Capital Role Partner',
+    email: `cap.${ts}@homestepin.com`,
+    passwordHash: hash,
+    role: 'Partner',
+    status: 'active',
+    emailVerified: true,
+  });
+  const [listAll, listDue, listPaid, searchPhone] = await Promise.all([
+    request('GET', '/api/admin/finance/partners?filter=ALL&page=1&limit=25', adminToken),
+    request('GET', '/api/admin/finance/partners?filter=OUTSTANDING', adminToken),
+    request('GET', '/api/admin/finance/partners?filter=PAID', adminToken),
+    request('GET', '/api/admin/finance/partners?search=9876599899', adminToken),
+  ]);
+  check(
+    '18. Partner list ALL/Due/Paid filters & phone/canonical-role search return accurate backend records',
+    listAll.status === 200 &&
+      listAll.data?.partners?.some(p => p.partnerId === partnerCap.customId) &&
+      listDue.data?.partners?.some(p => p.partnerId === partnerB.customId) &&
+      listPaid.data?.partners?.some(p => p.partnerId === partnerA.customId) &&
+      searchPhone.data?.partners?.some(p => p.partnerId === partnerCap.customId)
+  );
+
+  // 19. GET/POST comments on APPROVED settlement, 404 on invalid ID, 403 cross-partner ownership, balance unchanged
+  const [adminGetCmt, partnerGetCmt, crossPartnerCmt, invalidCmt, adminReplyApproved] = await Promise.all([
+    request('GET', `/api/admin/finance/settlements/${settlementId1}/comments`, adminToken),
+    request('GET', `/api/partner/finance/settlements/${settlementId1}/comments`, partnerAToken),
+    request('GET', `/api/partner/finance/settlements/${settlementId1}/comments`, partnerBToken),
+    request('POST', `/api/admin/finance/settlements/INVALID_SETTLE_${ts}/comments`, adminToken, { message: 'Hello' }),
+    request('POST', `/api/admin/finance/settlements/${settlementId1}/comments`, adminToken, { message: 'Receipt archived for audit.' }),
+  ]);
+  const sumAfterApprovedCmt = await request('GET', '/api/partner/finance/summary', partnerAToken);
+  check(
+    '19. GET/POST comments work on APPROVED claims, enforce 403/404, and never alter balance',
+    adminGetCmt.status === 200 &&
+      partnerGetCmt.status === 200 &&
+      crossPartnerCmt.status === 403 &&
+      invalidCmt.status === 404 &&
+      adminReplyApproved.status === 200 &&
+      (adminReplyApproved.data?.settlement?.comments?.length || 0) === 3 &&
+      sumAfterApprovedCmt.data?.outstandingCommission === 0
   );
 
   await new Promise(resolve => server.close(resolve));
