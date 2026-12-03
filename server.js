@@ -11862,6 +11862,7 @@ app.post('/api/admin/finance/settlements/:settlementId/review', authRequired, re
     adminId: req.auth.sub,
     reason: req.body?.reason,
     partnerId: req.body?.partnerId,
+    confirmedAmount: req.body?.confirmedAmount ?? req.body?.verifiedAmount,
     idempotent: Boolean(req.body?.idempotent),
   });
   if (settlement?.partnerId && !settlement?.alreadyConfirmed) {
@@ -11887,6 +11888,7 @@ app.post('/api/admin/finance/partners/:partnerId/settlements/:settlementId/confi
     action: 'APPROVE',
     adminId: req.auth.sub,
     partnerId: req.params.partnerId,
+    confirmedAmount: req.body?.confirmedAmount ?? req.body?.verifiedAmount,
     idempotent: true,
   });
   if (settlement?.partnerId && !settlement?.alreadyConfirmed) {

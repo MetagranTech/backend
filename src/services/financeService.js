@@ -1271,7 +1271,7 @@ async function getAdminPartnerAccount(partnerId, { section, page = 1, limit = 50
 
 async function reviewSettlement(
   settlementId,
-  { action, adminId, reason, partnerId, idempotent = false, proofUploader, proofDeleter }
+  { action, adminId, reason, partnerId, confirmedAmount, idempotent = false, proofUploader, proofDeleter }
 ) {
   const models = getModels();
   const sid = String(settlementId || '').trim();
@@ -1330,16 +1330,29 @@ async function reviewSettlement(
   const uploader = proofUploader || cloudinaryService.uploadPaymentProof;
   const deleter = proofDeleter || cloudinaryService.deleteTemporaryProofFile;
 
+  const originalClaimedAmount = roundInr(existingPre.amount);
+  let confirmedAmtPaise = toPaise(existingPre.verifiedAmount || existingPre.amount);
+
   if (act === 'APPROVE') {
-    const verifiedAmtPaise = toPaise(existingPre.verifiedAmount || existingPre.amount);
-    if (verifiedAmtPaise <= 0) {
+    if (confirmedAmount !== undefined && confirmedAmount !== null && String(confirmedAmount).trim() !== '') {
+      const parsed = Number(confirmedAmount);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        const err = new Error('Confirmed amount must be a valid number greater than ₹0.');
+        err.status = 400;
+        err.code = 'INVALID_CONFIRMED_AMOUNT';
+        throw err;
+      }
+      confirmedAmtPaise = toPaise(parsed);
+    }
+    if (confirmedAmtPaise <= 0) {
       const err = new Error('Payment amount must be positive.');
       err.status = 400;
+      err.code = 'INVALID_CONFIRMED_AMOUNT';
       throw err;
     }
-    if (verifiedAmtPaise > beforeOutstandingPaise + 1) {
+    if (confirmedAmtPaise > beforeOutstandingPaise + 1) {
       const err = new Error(
-        `Claimed payment amount (₹${fromPaise(verifiedAmtPaise)}) exceeds partner outstanding commission (₹${beforeOutstanding}).`
+        `Confirmed payment amount (₹${fromPaise(confirmedAmtPaise)}) exceeds partner outstanding commission (₹${beforeOutstanding}).`
       );
       err.status = 400;
       err.code = 'AMOUNT_EXCEEDS_OUTSTANDING';
@@ -1378,12 +1391,17 @@ async function reviewSettlement(
   }
 
   const targetStatus = act === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+  const confirmedAmt = fromPaise(confirmedAmtPaise);
   const updateSet = {
     status: targetStatus,
     reviewedBy: String(adminId),
     reviewedAt: new Date(),
     rejectionReason: act === 'REJECT' ? String(reason).trim() : null,
   };
+  if (act === 'APPROVE') {
+    // Preserve original partner-claimed `amount`; store Admin-confirmed amount in `verifiedAmount`.
+    updateSet.verifiedAmount = confirmedAmt;
+  }
   if (uploadResult) {
     updateSet.paymentProofUrl = uploadResult.secure_url;
     updateSet.cloudinaryPublicId = uploadResult.public_id;
@@ -1425,6 +1443,11 @@ async function reviewSettlement(
     const afterOutstandingPaise = Math.max(0, beforeOutstandingPaise - verifiedAmtPaise);
     const afterOutstanding = fromPaise(afterOutstandingPaise);
     const amt = fromPaise(verifiedAmtPaise);
+    const amountDifference = roundInr(amt - originalClaimedAmount);
+    const diffLabel =
+      Math.abs(amountDifference) > 0.009
+        ? ` (Claimed: ₹${originalClaimedAmount}, Admin Confirmed: ₹${amt})`
+        : '';
 
     const setFields = {
       outstandingCommission: afterOutstanding,
@@ -1464,7 +1487,7 @@ async function reviewSettlement(
       currency: 'INR',
       balanceBefore: beforeOutstanding,
       balanceAfter: afterOutstanding,
-      description: `Admin verified partner ${locked.paymentMethod} payment ${locked.settlementId}${locked.utrReference ? ` (UTR: ${locked.utrReference})` : ' (Screenshot Proof)'}`,
+      description: `Admin verified partner ${locked.paymentMethod} payment ${locked.settlementId}${locked.utrReference ? ` (UTR: ${locked.utrReference})` : ' (Screenshot Proof)'}${diffLabel}`,
       actorId: String(adminId),
       actorRole: 'admin',
       metadata: {
@@ -1472,6 +1495,9 @@ async function reviewSettlement(
         paymentMethod: locked.paymentMethod,
         paymentProofUrl: locked.paymentProofUrl,
         cloudinaryPublicId: locked.cloudinaryPublicId || null,
+        originalClaimedAmount,
+        confirmedAmount: amt,
+        amountDifference,
       },
     });
 
@@ -1483,10 +1509,17 @@ async function reviewSettlement(
       partnerId: locked.partnerId,
       settlementId: locked.settlementId,
       amount: amt,
-      beforeState: { outstandingCommission: beforeOutstanding, status: existingPre.status },
+      beforeState: {
+        outstandingCommission: beforeOutstanding,
+        status: existingPre.status,
+        originalClaimedAmount,
+      },
       afterState: {
         outstandingCommission: afterOutstanding,
         status: 'APPROVED',
+        originalClaimedAmount,
+        confirmedAmount: amt,
+        amountDifference,
         cloudinaryPublicId: locked.cloudinaryPublicId || null,
       },
     });
