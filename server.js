@@ -714,31 +714,35 @@ function setupWebSocketServer(httpServer) {
           return null;
         }
 
-        ws.user = { ...decoded, customId: dbUser.customId, _id: String(dbUser._id) };
+        const normalizedRole = String(dbUser.role || decoded.role || '').toLowerCase();
+        ws.user = { ...decoded, role: normalizedRole, customId: dbUser.customId, _id: String(dbUser._id) };
         registerUserSockets(ws.user, ws);
         if (dbUser.customId) {
           addSocketToRoom(`user_${dbUser.customId}`, ws);
         }
         addSocketToRoom(`user_${String(dbUser._id)}`, ws);
-        if (dbUser && (decoded.role === 'worker' || decoded.role === 'partner')) {
+        if (dbUser && (normalizedRole === 'worker' || normalizedRole === 'partner')) {
           User.updateOne({ _id: dbUser._id }, { $set: { online: true } }).catch(() => {});
         }
-        console.log(`[WS_AUTH] userId=${userId} role=${decoded.role || 'unknown'}`);
-        ws.send(JSON.stringify({ type: 'authenticated', user: decoded }));
-        return decoded;
+        console.log(`[WS_AUTH] userId=${userId} role=${normalizedRole || 'unknown'}`);
+        ws.send(JSON.stringify({ type: 'authenticated', user: ws.user }));
+        return ws.user;
       } catch (err) {
-        ws.user = { ...decoded, customId: dbUser.customId, _id: String(dbUser._id) };
+        const normalizedRole = String(decoded.role || '').toLowerCase();
+        ws.user = { ...decoded, role: normalizedRole, _id: String(decoded._id || decoded.sub || '') };
         registerUserSockets(ws.user, ws);
-        if (dbUser.customId) {
-          addSocketToRoom(`user_${dbUser.customId}`, ws);
+        if (decoded.customId) {
+          addSocketToRoom(`user_${decoded.customId}`, ws);
         }
-        addSocketToRoom(`user_${String(dbUser._id)}`, ws);
-        if (decoded && (decoded.role === 'worker' || decoded.role === 'partner')) {
+        if (ws.user._id) {
+          addSocketToRoom(`user_${ws.user._id}`, ws);
+        }
+        if (decoded && (normalizedRole === 'worker' || normalizedRole === 'partner')) {
           User.updateOne({ $or: [{ customId: userId }, { _id: userId }] }, { $set: { online: true } }).catch(() => {});
         }
-        console.log(`[WS_AUTH] userId=${userId} role=${decoded.role || 'unknown'} (cache-fallback)`);
-        ws.send(JSON.stringify({ type: 'authenticated', user: decoded }));
-        return decoded;
+        console.log(`[WS_AUTH] userId=${userId} role=${normalizedRole || 'unknown'} (cache-fallback)`);
+        ws.send(JSON.stringify({ type: 'authenticated', user: ws.user }));
+        return ws.user;
       }
     };
 
@@ -753,6 +757,14 @@ function setupWebSocketServer(httpServer) {
     ws.on('message', async (raw) => {
       try {
         const data = JSON.parse(raw.toString());
+
+        if (data.type === 'ping') {
+          ws.isAlive = true;
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+          }
+          return;
+        }
 
         if (data.type === 'auth' || data.type === 'join') {
           await verifyAndRegisterWsUser(data.token);
@@ -16371,6 +16383,24 @@ app.get('/api/customer/support-chat/messages', authRequired, requireRoles('custo
     const limitNum = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
 
     const filter = { conversationId: conversation.conversationId, customerId: String(req.auth.sub) };
+    const afterRaw = req.query.after ? String(req.query.after).trim() : '';
+    if (afterRaw) {
+      const afterDate = new Date(afterRaw);
+      if (!Number.isNaN(afterDate.getTime())) {
+        const missed = await SupportMessage.find({ ...filter, createdAt: { $gt: afterDate } })
+          .sort({ createdAt: 1, _id: 1 })
+          .limit(200)
+          .lean();
+        return res.json({
+          success: true,
+          conversation,
+          messages: missed,
+          hasMore: false,
+          unreadCount: Number(conversation?.unreadByCustomer || 0),
+        });
+      }
+    }
+
     const total = await SupportMessage.countDocuments(filter);
     const totalPages = Math.max(1, Math.ceil(total / limitNum));
     const skipFromNewest = (pageNum - 1) * limitNum;
@@ -16582,6 +16612,22 @@ app.get('/api/admin/support-chat/conversations/:conversationId/messages', authRe
     const limitNum = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '100'), 10) || 100));
 
     const filter = { conversationId: conv.conversationId };
+    const afterRaw = req.query.after ? String(req.query.after).trim() : '';
+    if (afterRaw) {
+      const afterDate = new Date(afterRaw);
+      if (!Number.isNaN(afterDate.getTime())) {
+        const missed = await SupportMessage.find({ ...filter, createdAt: { $gt: afterDate } })
+          .sort({ createdAt: 1, _id: 1 })
+          .limit(200)
+          .lean();
+        return res.json({
+          success: true,
+          conversation: conv,
+          messages: missed,
+        });
+      }
+    }
+
     const total = await SupportMessage.countDocuments(filter);
     const totalPages = Math.max(1, Math.ceil(total / limitNum));
     const rawMsgs = await SupportMessage.find(filter)

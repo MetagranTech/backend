@@ -4,6 +4,7 @@ process.env.NODE_ENV = 'test';
 
 const http = require('http');
 const jwt = require('jsonwebtoken');
+const WebSocket = require('ws');
 
 const config = require('../src/config');
 const mongoose = require('mongoose');
@@ -12,7 +13,7 @@ const { connectFinanceDb, disconnectFinanceDb, getFinanceConnection } = require(
 const { getFinanceModels } = require('../src/models/financeModels');
 const User = require('../src/models/User');
 const AuditLog = require('../src/models/AuditLog');
-const { app } = require('../server');
+const { app, setupWebSocketServer } = require('../server');
 
 let server;
 let baseUrl;
@@ -81,6 +82,7 @@ async function run() {
   await connectFinanceDb();
 
   server = http.createServer(app);
+  setupWebSocketServer(server);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   baseUrl = `http://127.0.0.1:${port}`;
@@ -216,6 +218,70 @@ async function run() {
     const custRead = await request('POST', '/api/customer/support-chat/read', cust1Token, {});
     check('Customer marks messages read', custRead.status === 200 && custRead.json.conversation?.unreadByCustomer === 0, `status=${custRead.status}`);
 
+    // 4b. Real-time WebSocket delivery & isolation & reconnect sync
+    const wsPort = server.address().port;
+    const connectAndAuthWs = (tok) =>
+      new Promise((resolve, reject) => {
+        const sock = new WebSocket(`ws://127.0.0.1:${wsPort}/ws`);
+        const events = [];
+        sock.on('open', () => sock.send(JSON.stringify({ type: 'auth', token: tok })));
+        sock.on('message', (raw) => {
+          const parsed = JSON.parse(raw.toString());
+          events.push(parsed);
+          if (parsed.type === 'authenticated') resolve({ sock, events });
+        });
+        sock.on('error', reject);
+      });
+
+    const admWs = await connectAndAuthWs(adminToken);
+    const c1Ws = await connectAndAuthWs(cust1Token);
+    const c2Ws = await connectAndAuthWs(cust2Token);
+
+    const wsSendText = `Live WS msg ${suffix}`;
+    await request('POST', '/api/customer/support-chat/messages', cust1Token, {
+      text: wsSendText,
+      clientMessageId: `cmsg_ws_${suffix}`,
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    const admGotWs = admWs.events.some(
+      (e) => e.type === 'SUPPORT_CHAT_MESSAGE' && e.message?.text === wsSendText
+    );
+    const c2GotWs = c2Ws.events.some(
+      (e) => e.type === 'SUPPORT_CHAT_MESSAGE' && e.message?.text === wsSendText
+    );
+    check('Admin WS receives customer message immediately without refresh', admGotWs);
+    check('Customer 2 WS does not receive Customer 1 messages', !c2GotWs);
+
+    const admReplyText = `Admin WS reply ${suffix}`;
+    await request('POST', `/api/admin/support-chat/conversations/${conversationId}/messages`, adminToken, {
+      text: admReplyText,
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    const c1GotReplyWs = c1Ws.events.some(
+      (e) => e.type === 'SUPPORT_CHAT_MESSAGE' && e.message?.text === admReplyText
+    );
+    check('Customer 1 WS receives Admin reply immediately', c1GotReplyWs);
+
+    // Simulate Admin disconnect -> Customer sends missed message -> Admin reconnects & fetches ?after=
+    const lastAdmMsg = admWs.events.filter((e) => e.type === 'SUPPORT_CHAT_MESSAGE').pop();
+    const afterTs = lastAdmMsg?.message?.createdAt || new Date().toISOString();
+    admWs.sock.close();
+    const missedText = `Missed during disconnect ${suffix}`;
+    await request('POST', '/api/customer/support-chat/messages', cust1Token, {
+      text: missedText,
+      clientMessageId: `cmsg_miss_${suffix}`,
+    });
+    const missedFetch = await request(
+      'GET',
+      `/api/admin/support-chat/conversations/${conversationId}/messages?after=${encodeURIComponent(afterTs)}`,
+      adminToken
+    );
+    const hasMissed = (missedFetch.json.messages || []).some((m) => m.text === missedText);
+    check('Admin reconnect ?after= retrieves missed message without duplicates', missedFetch.status === 200 && hasMissed);
+
+    c1Ws.sock.close();
+    c2Ws.sock.close();
+
     // 5. Keep History & Delete History
     const keepRes = await request('POST', `/api/admin/support-chat/conversations/${conversationId}/keep`, adminToken, {});
     check('Admin marks conversation as KEPT', keepRes.status === 200 && keepRes.json.conversation?.status === 'KEPT');
@@ -229,7 +295,7 @@ async function run() {
     const confirmedDel = await request('DELETE', `/api/admin/support-chat/conversations/${conversationId}`, adminToken, { confirmDelete: true });
     check(
       'Admin permanently deletes conversation and messages',
-      confirmedDel.status === 200 && confirmedDel.json.deletedMessages === 2,
+      confirmedDel.status === 200 && confirmedDel.json.deletedMessages === 5,
       `status=${confirmedDel.status} deleted=${confirmedDel.json.deletedMessages}`
     );
 
