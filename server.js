@@ -11777,6 +11777,19 @@ app.get('/api/admin/finance/partners/:partnerId', authRequired, requireRoles('ad
   }
 
   const workerUser = await findUserByIdOrIdentifier(req.params.partnerId).catch(() => null);
+  if (
+    !detail.account &&
+    !workerUser &&
+    (detail.codHistory || []).length === 0 &&
+    (detail.ledger || []).length === 0 &&
+    (detail.settlements || []).length === 0 &&
+    (detail.earnings || []).length === 0
+  ) {
+    const err = new Error(`Partner not found: ${req.params.partnerId}`);
+    err.status = 404;
+    err.code = 'PARTNER_NOT_FOUND';
+    throw err;
+  }
   const bookingIds = Array.from(
     new Set((detail.earnings || []).map(e => String(e.bookingId || '')).filter(Boolean))
   );

@@ -365,6 +365,10 @@ async function run() {
   const unauthAdmin = await request('GET', `/api/admin/finance/partners/${pidA}`, tokenA);
   check('RBAC blocks partner from admin finance endpoint', unauthAdmin.status === 403);
 
+  // 7. Invalid partner ID returns 404
+  const notFoundRes = await request('GET', '/api/admin/finance/partners/INVALID_PARTNER_999', adminToken);
+  check('Invalid partner ID returns 404 Not Found', notFoundRes.status === 404, `got ${notFoundRes.status}`);
+
   await new Promise(resolve => server.close(resolve));
   await disconnectFinanceDb();
   await disconnectDb();
