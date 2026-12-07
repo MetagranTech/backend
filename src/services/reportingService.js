@@ -65,20 +65,82 @@ function formatRangeLabel(startDate, endDate) {
   return `${sStr} – ${eStr}`;
 }
 
+const LIFECYCLE_STATUS_BUCKETS = {
+  CREATED: ['PENDING', 'CONFIRMED', 'CREATED', 'REQUESTED', 'SEARCHING_WORKER', 'OPEN', 'DRAFT', 'INITIATED', 'NEW'],
+  ACCEPTED: ['ACCEPTED', 'ASSIGNED', 'WORKER_ASSIGNED', 'WORKER_ACCEPTED', 'MATCHED', 'DISPATCHED'],
+  TRAVELLING: ['TRAVELLING', 'ON_THE_WAY', 'WORKER_ON_THE_WAY', 'EN_ROUTE', 'ENROUTE'],
+  ARRIVED: ['ARRIVED', 'ENTERED_HOME', 'ENTEREDHOME', 'REACHED'],
+  IN_PROGRESS: ['INPROGRESS', 'IN_PROGRESS', 'WORK_STARTED', 'STARTED', 'ONGOING'],
+  COMPLETED: ['COMPLETED', 'RESOLVED', 'PAYMENT_COMPLETED', 'PAYMENT_SETTLED', 'WORK_FINISHED', 'CUSTOMER_CONFIRMED', 'FINISHED', 'SETTLED', 'PAID', 'CLOSED', 'DONE'],
+  CANCELLED: ['CANCELLED', 'CANCELED', 'REJECTED', 'DECLINED', 'ABORTED'],
+  FAILED: ['FAILED', 'EXPIRED', 'TIMED_OUT', 'NO_WORKER_FOUND'],
+};
+
 /**
  * Canonical status mapper.
+ * Maps all known raw/legacy statuses to one of the mutually exclusive lifecycle states,
+ * or 'Unknown' for unmapped non-empty statuses so nothing is silently dropped.
  */
 function getCanonicalStatus(status) {
   if (!status) return 'Created';
-  const s = String(status).trim().toUpperCase();
-  if (['PENDING', 'CREATED', 'REQUESTED', 'SEARCHING_WORKER', 'OPEN'].includes(s)) return 'Created';
-  if (['ACCEPTED', 'ASSIGNED', 'WORKER_ASSIGNED', 'WORKER_ACCEPTED'].includes(s)) return 'Accepted';
-  if (['TRAVELLING', 'ON_THE_WAY', 'WORKER_ON_THE_WAY'].includes(s)) return 'Travelling';
-  if (['ARRIVED', 'ENTERED_HOME', 'ENTEREDHOME'].includes(s)) return 'Arrived';
-  if (['INPROGRESS', 'IN_PROGRESS', 'WORK_STARTED', 'STARTED'].includes(s)) return 'InProgress';
-  if (['COMPLETED', 'RESOLVED', 'PAYMENT_COMPLETED', 'PAYMENT_SETTLED', 'WORK_FINISHED', 'CUSTOMER_CONFIRMED', 'FINISHED', 'SETTLED'].includes(s)) return 'Completed';
-  if (['CANCELLED', 'REJECTED', 'DECLINED', 'EXPIRED'].includes(s)) return 'Cancelled';
-  return status;
+  const s = String(status).trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (LIFECYCLE_STATUS_BUCKETS.CREATED.includes(s)) return 'Created';
+  if (LIFECYCLE_STATUS_BUCKETS.ACCEPTED.includes(s)) return 'Accepted';
+  if (LIFECYCLE_STATUS_BUCKETS.TRAVELLING.includes(s)) return 'Travelling';
+  if (LIFECYCLE_STATUS_BUCKETS.ARRIVED.includes(s)) return 'Arrived';
+  if (LIFECYCLE_STATUS_BUCKETS.IN_PROGRESS.includes(s)) return 'InProgress';
+  if (LIFECYCLE_STATUS_BUCKETS.COMPLETED.includes(s)) return 'Completed';
+  if (LIFECYCLE_STATUS_BUCKETS.CANCELLED.includes(s)) return 'Cancelled';
+  if (LIFECYCLE_STATUS_BUCKETS.FAILED.includes(s)) return 'Failed';
+  return 'Unknown';
+}
+
+function matchesBookingStatusFilter(rawStatus, filter) {
+  if (!filter || String(filter).trim().toLowerCase() === 'all') return true;
+  const canonical = getCanonicalStatus(rawStatus);
+  const f = String(filter).trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (['PENDING', 'CREATED', 'NEW', 'REQUESTED', 'SEARCHING_WORKER', 'OPEN'].includes(f)) {
+    return canonical === 'Created';
+  }
+  if (['ACCEPTED', 'ASSIGNED', 'ASSIGNED_TRANSIT', 'WORKER_ASSIGNED', 'WORKER_ACCEPTED'].includes(f)) {
+    return canonical === 'Accepted' || canonical === 'Travelling' || canonical === 'Arrived';
+  }
+  if (['TRAVELLING', 'ON_THE_WAY', 'WORKER_ON_THE_WAY'].includes(f)) {
+    return canonical === 'Travelling';
+  }
+  if (['ARRIVED', 'ENTERED_HOME', 'ENTEREDHOME'].includes(f)) {
+    return canonical === 'Arrived';
+  }
+  if (['INPROGRESS', 'IN_PROGRESS', 'WORK_STARTED', 'STARTED', 'ONGOING'].includes(f)) {
+    return canonical === 'InProgress';
+  }
+  if (['COMPLETED', 'RESOLVED', 'PAYMENT_COMPLETED', 'PAYMENT_SETTLED', 'WORK_FINISHED', 'CUSTOMER_CONFIRMED', 'FINISHED', 'SETTLED'].includes(f)) {
+    return canonical === 'Completed';
+  }
+  if (['CANCELLED', 'CANCELED', 'REJECTED', 'DECLINED', 'ABORTED'].includes(f)) {
+    return canonical === 'Cancelled';
+  }
+  if (['FAILED', 'EXPIRED', 'TIMED_OUT', 'NO_WORKER_FOUND'].includes(f)) {
+    return canonical === 'Failed';
+  }
+  if (f === 'UNKNOWN') {
+    return canonical === 'Unknown';
+  }
+  return String(rawStatus || '').trim().toUpperCase() === f;
+}
+
+function deduplicateBookings(bookings = []) {
+  const seen = new Set();
+  const unique = [];
+  for (const b of bookings) {
+    const key = String(b?._id || b?.customId || b?.id || '');
+    if (key) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    unique.push(b);
+  }
+  return unique;
 }
 
 /**
@@ -98,15 +160,16 @@ function getBookingPriceNum(b) {
  * Generate period summary metrics derived from authoritative Booking and Payment records.
  */
 async function getPeriodSummary(startDate, endDate) {
-  const bookings = await Booking.find({
+  const rawBookings = await Booking.find({
     createdAt: { $gte: startDate, $lte: endDate },
   }).lean();
+  const bookings = deduplicateBookings(rawBookings);
 
   const payments = await Payment.find({
     createdAt: { $gte: startDate, $lte: endDate },
   }).lean();
 
-  // Status counts
+  // Mutually exclusive lifecycle status counts
   let newBookings = 0;
   let pendingBookings = 0;
   let acceptedBookings = 0;
@@ -116,6 +179,8 @@ async function getPeriodSummary(startDate, endDate) {
   let completedBookings = 0;
   let cancelledBookings = 0;
   let failedBookings = 0;
+  let unknownBookings = 0;
+  const unknownStatusSet = new Set();
 
   let totalBookingValue = 0;
   let pendingPayments = 0;
@@ -156,16 +221,20 @@ async function getPeriodSummary(startDate, endDate) {
       }
     } else if (cStatus === 'Cancelled') {
       cancelledBookings++;
+    } else if (cStatus === 'Failed') {
+      failedBookings++;
+    } else {
+      unknownBookings++;
+      if (b.status) unknownStatusSet.add(String(b.status));
     }
 
-    // Check failed
-    if (pStatus === 'FAILED' || b.status === 'DECLINED') {
-      failedBookings++;
+    // Track payment failures separately from booking lifecycle status
+    if (pStatus === 'FAILED') {
       failedPayments += bPrice;
     }
 
     // Check pending payment
-    if (cStatus !== 'Cancelled' && cStatus !== 'Completed') {
+    if (cStatus !== 'Cancelled' && cStatus !== 'Failed' && cStatus !== 'Completed') {
       if (['PENDING', 'CREATED', 'AUTHORIZED'].includes(pStatus) || !b.paymentStatus) {
         pendingPayments += bPrice;
       }
@@ -189,6 +258,7 @@ async function getPeriodSummary(startDate, endDate) {
     }
   });
 
+  const assignedTransitBookings = acceptedBookings + travellingBookings + arrivedBookings;
   const totalBookings = bookings.length;
   const netRevenue = Math.max(0, actualCollectedPayments - refundedPayments);
   const avgBookingValue = totalBookings > 0 ? Math.round(totalBookingValue / totalBookings) : 0;
@@ -201,10 +271,13 @@ async function getPeriodSummary(startDate, endDate) {
     acceptedBookings,
     travellingBookings,
     arrivedBookings,
+    assignedTransitBookings,
     inProgressBookings,
     completedBookings,
     cancelledBookings,
     failedBookings,
+    unknownBookings,
+    unknownStatuses: Array.from(unknownStatusSet),
     totalBookingValue,
     totalBookingValueFormatted: `₹${totalBookingValue.toLocaleString('en-IN')}`,
     actualCollectedPayments,
@@ -971,9 +1044,12 @@ function generateCsv(arg1, arg2) {
 }
 
 module.exports = {
+  LIFECYCLE_STATUS_BUCKETS,
   getPeriodDateRange,
   formatRangeLabel,
   getCanonicalStatus,
+  matchesBookingStatusFilter,
+  deduplicateBookings,
   getBookingPriceNum,
   getPeriodSummary,
   getTrendsBreakdown,

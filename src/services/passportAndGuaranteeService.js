@@ -245,7 +245,8 @@ async function createOrUpdatePassportAndGuarantee(booking) {
       guarantee: {
         guaranteeId: guaranteeDoc ? guaranteeDoc.guaranteeId : guaranteeId,
         status: guaranteeDoc ? guaranteeDoc.status : guaranteeStatus,
-        warrantyDays: 7,
+        warrantyDays,
+        guaranteePeriodDays: warrantyDays,
         startDate,
         endDate,
         revisitBookingId: booking.revisitBookingId || null,

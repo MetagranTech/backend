@@ -45,18 +45,17 @@ async function getOrCreateWarrantyConfig() {
  * Service-specific overrides take precedence over category overrides and global default.
  * Never mutates or recalculates historical bookings.
  */
-async function resolveApplicableWarrantyPolicy(serviceName = '', categoryName = '') {
-  const cfg = await getOrCreateWarrantyConfig();
-  const policyVersion = Number(cfg.policyVersion || 1);
+function resolvePolicyFromConfig(cfg, serviceName = '', categoryName = '') {
+  const policyVersion = Number(cfg?.policyVersion || 1);
 
-  if (!cfg.enabled) {
+  if (!cfg || !cfg.enabled) {
     return {
       enabled: false,
       warrantyDays: 0,
       source: 'global-disabled',
       guaranteeSource: 'GLOBAL',
       policyVersion,
-      effectiveFrom: cfg.effectiveFrom,
+      effectiveFrom: cfg?.effectiveFrom || null,
     };
   }
 
@@ -106,6 +105,11 @@ async function resolveApplicableWarrantyPolicy(serviceName = '', categoryName = 
     policyVersion,
     effectiveFrom: cfg.effectiveFrom,
   };
+}
+
+async function resolveApplicableWarrantyPolicy(serviceName = '', categoryName = '') {
+  const cfg = await getOrCreateWarrantyConfig();
+  return resolvePolicyFromConfig(cfg, serviceName, categoryName);
 }
 
 async function updateWarrantyConfig({
@@ -332,6 +336,7 @@ async function overrideBookingGuarantee({
 
 module.exports = {
   getOrCreateWarrantyConfig,
+  resolvePolicyFromConfig,
   resolveApplicableWarrantyPolicy,
   updateWarrantyConfig,
   overrideBookingGuarantee,

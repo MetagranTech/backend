@@ -4284,10 +4284,12 @@ app.get('/api/services', async (req, res) => {
   }).sort({ displayOrder: 1, createdAt: 1 }).lean();
 
   const ratingsMap = await computeAuthoritativeServiceRatingsMap(services);
+  const warrantyCfg = await warrantyService.getOrCreateWarrantyConfig();
 
   const formatted = {
     services: services.map(s => {
       const stats = ratingsMap.get(s._id.toString()) || { ratingAvg: null, ratingCount: 0 };
+      const svcPolicy = warrantyService.resolvePolicyFromConfig(warrantyCfg, s.name, s.category);
       return {
       _id: s._id.toString(),
       id: s.customId || s.slug || s._id.toString(),
@@ -4334,6 +4336,10 @@ app.get('/api/services', async (req, res) => {
       createdAt: s.createdAt || new Date().toISOString(),
       updatedAt: s.updatedAt || s.createdAt || new Date().toISOString(),
       version: typeof s.__v === 'number' ? s.__v : 1,
+      warrantyEnabled: Boolean(svcPolicy.enabled),
+      warrantyDays: Number(svcPolicy.warrantyDays || 0),
+      guaranteePeriodDays: Number(svcPolicy.warrantyDays || 0),
+      guaranteeSource: svcPolicy.guaranteeSource || 'GLOBAL',
     };
     }),
   };
@@ -7629,21 +7635,24 @@ async function transitionBooking(bookingId, action, actor, payload = {}) {
     try {
       const passportRes = await createOrUpdatePassportAndGuarantee(booking);
       if (passportRes && passportRes.guarantee && passportRes.guarantee.status === 'ACTIVE') {
+        const gDays = Number(
+          passportRes.guarantee.guaranteePeriodDays ?? passportRes.guarantee.warrantyDays ?? 0
+        );
         const endDateStr = passportRes.guarantee.endDate
           ? new Date(passportRes.guarantee.endDate).toLocaleDateString('en-IN', {
               day: 'numeric',
               month: 'short',
               year: 'numeric',
             })
-          : '7 days';
+          : `${gDays} day${gDays === 1 ? '' : 's'}`;
 
         await createAndDispatchNotification({
           recipientId: booking.customerId,
           eventId: `evt_guarantee_${booking.customId || booking.id}`,
           type: 'GUARANTEE_ACTIVATED',
           priority: 'IMPORTANT',
-          title: '7-Day Service Guarantee Activated',
-          body: `Your 7-day guarantee for ${booking.service} is active until ${endDateStr}. If the same issue returns, request a free revisit anytime.`,
+          title: `${gDays}-Day Service Guarantee Activated`,
+          body: `Your ${gDays}-day guarantee for ${booking.service} is active until ${endDateStr}. If the same issue returns, request a free revisit anytime.`,
           bookingId: booking.customId || booking.id,
           deepLink: `homestepin://passport/${booking.customId || booking.id}`,
         });
@@ -8427,10 +8436,18 @@ app.get(['/api/customer/service-passport', '/api/passport', '/api/customer/passp
       homeAddress: records.length > 0 ? records[0].address : null,
     };
 
+    const warrantyCfg = await warrantyService.getOrCreateWarrantyConfig();
+
     return res.json({
       overview,
       categories,
       timeline: records,
+      warrantyConfig: {
+        enabled: Boolean(warrantyCfg.enabled),
+        defaultWarrantyDays: Number(warrantyCfg.defaultWarrantyDays ?? 0),
+        policyVersion: Number(warrantyCfg.policyVersion || 1),
+        updatedAt: warrantyCfg.updatedAt || null,
+      },
     });
   } catch (err) {
     console.error('[Passport Fetch Error]:', err);
@@ -8814,6 +8831,24 @@ app.get(['/api/worker/performance', '/api/worker/:workerId/performance'], authRe
   }
 });
 
+// Public / Customer-facing Active Guarantee Policy Configuration
+app.get(['/api/warranty-config', '/api/customer/warranty-config'], async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const config = await warrantyService.getOrCreateWarrantyConfig();
+    return res.json({
+      enabled: Boolean(config.enabled),
+      defaultWarrantyDays: Number(config.defaultWarrantyDays ?? 0),
+      policyVersion: Number(config.policyVersion || 1),
+      categoryOverrides: Array.isArray(config.categoryOverrides) ? config.categoryOverrides : [],
+      serviceOverrides: Array.isArray(config.serviceOverrides) ? config.serviceOverrides : [],
+      updatedAt: config.updatedAt || null,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to load guarantee configuration.' });
+  }
+});
+
 // 6B. Admin Warranty Policy Configuration (GET & UPDATE)
 app.get('/api/admin/warranty', authRequired, requireRoles('admin'), async (req, res) => {
   try {
@@ -8854,6 +8889,9 @@ async function handleAdminWarrantyUpdate(req, res) {
       defaultWarrantyDays: updated.defaultWarrantyDays,
       reason: reason || '',
     });
+
+    catalogCache.services = null;
+    catalogCache.servicesExp = 0;
 
     return res.json({
       success: true,
@@ -13298,21 +13336,64 @@ app.get('/api/admin/bookings', authRequired, requireRoles('admin'), async (req, 
   }
 
   if (status && status !== 'all') {
-    const s = String(status).trim().toUpperCase();
-    if (['PENDING', 'CREATED', 'REQUESTED', 'SEARCHING_WORKER', 'OPEN'].includes(s)) {
-      query.status = { $in: CANONICAL_PENDING_STATUS_VARIANTS };
-    } else if (['ACCEPTED', 'ASSIGNED', 'WORKER_ASSIGNED', 'WORKER_ACCEPTED'].includes(s)) {
-      query.status = { $in: CANONICAL_ASSIGNED_STATUS_VARIANTS };
+    const s = String(status).trim().toUpperCase().replace(/[\s-]+/g, '_');
+    if (['PENDING', 'CREATED', 'NEW', 'REQUESTED', 'SEARCHING_WORKER', 'OPEN', 'DRAFT', 'INITIATED'].includes(s)) {
+      query.status = {
+        $in: [
+          'PENDING', 'pending', 'Pending',
+          'CONFIRMED', 'confirmed', 'Confirmed',
+          'CREATED', 'created', 'Created',
+          'REQUESTED', 'requested', 'Requested',
+          'SEARCHING_WORKER', 'searching_worker',
+          'OPEN', 'open', 'Open',
+          'DRAFT', 'draft', 'INITIATED', 'initiated', 'NEW', 'new',
+        ],
+      };
+    } else if (['ACCEPTED', 'ASSIGNED', 'ASSIGNED_TRANSIT', 'WORKER_ASSIGNED', 'WORKER_ACCEPTED', 'MATCHED', 'DISPATCHED'].includes(s)) {
+      // Mutually exclusive Assigned / Transit bucket (Accepted + Travelling + Arrived; excludes InProgress)
+      query.status = {
+        $in: [
+          'WORKER_ASSIGNED', 'worker_assigned', 'Worker_Assigned', 'ASSIGNED', 'assigned', 'Assigned',
+          'WORKER_ACCEPTED', 'worker_accepted', 'Worker_Accepted', 'ACCEPTED', 'accepted', 'Accepted',
+          'MATCHED', 'matched', 'DISPATCHED', 'dispatched',
+          'TRAVELLING', 'travelling', 'Travelling', 'ON_THE_WAY', 'on_the_way', 'Worker on the way', 'EN_ROUTE', 'en_route', 'ENROUTE', 'enroute',
+          'ARRIVED', 'arrived', 'Arrived', 'ENTERED_HOME', 'entered_home', 'enteredhome', 'EnteredHome', 'REACHED', 'reached',
+        ],
+      };
     } else if (['TRAVELLING', 'ON_THE_WAY', 'WORKER_ON_THE_WAY'].includes(s)) {
-      query.status = { $in: ['TRAVELLING', 'travelling', 'Travelling', 'WORKER_ON_THE_WAY', 'worker_on_the_way', 'ON_THE_WAY', 'on_the_way', 'Worker on the way'] };
+      query.status = { $in: ['TRAVELLING', 'travelling', 'Travelling', 'WORKER_ON_THE_WAY', 'worker_on_the_way', 'ON_THE_WAY', 'on_the_way', 'Worker on the way', 'EN_ROUTE', 'en_route', 'ENROUTE', 'enroute'] };
     } else if (['ARRIVED', 'ENTERED_HOME', 'ENTEREDHOME'].includes(s)) {
-      query.status = { $in: ['ARRIVED', 'arrived', 'Arrived', 'ENTERED_HOME', 'entered_home', 'enteredhome', 'EnteredHome'] };
-    } else if (['INPROGRESS', 'IN_PROGRESS', 'WORK_STARTED', 'STARTED'].includes(s)) {
-      query.status = { $in: ['WORK_STARTED', 'work_started', 'Work started', 'IN_PROGRESS', 'in_progress', 'INPROGRESS', 'inprogress', 'STARTED', 'started'] };
-    } else if (['COMPLETED', 'RESOLVED', 'PAYMENT_COMPLETED', 'PAYMENT_SETTLED'].includes(s)) {
-      query.status = { $in: CANONICAL_COMPLETED_STATUS_VARIANTS };
-    } else if (['CANCELLED', 'REJECTED', 'DECLINED', 'EXPIRED'].includes(s)) {
-      query.status = { $in: CANONICAL_CANCELLED_STATUS_VARIANTS };
+      query.status = { $in: ['ARRIVED', 'arrived', 'Arrived', 'ENTERED_HOME', 'entered_home', 'enteredhome', 'EnteredHome', 'REACHED', 'reached'] };
+    } else if (['INPROGRESS', 'IN_PROGRESS', 'WORK_STARTED', 'STARTED', 'ONGOING'].includes(s)) {
+      query.status = { $in: ['WORK_STARTED', 'work_started', 'Work started', 'IN_PROGRESS', 'in_progress', 'INPROGRESS', 'inprogress', 'InProgress', 'STARTED', 'started', 'ONGOING', 'ongoing'] };
+    } else if (['COMPLETED', 'RESOLVED', 'PAYMENT_COMPLETED', 'PAYMENT_SETTLED', 'WORK_FINISHED', 'CUSTOMER_CONFIRMED', 'FINISHED', 'SETTLED', 'PAID', 'CLOSED', 'DONE'].includes(s)) {
+      query.status = {
+        $in: [
+          'COMPLETED', 'completed', 'Completed',
+          'WORK_FINISHED', 'work_finished', 'Work finished', 'Finished', 'finished',
+          'CUSTOMER_CONFIRMED', 'customer_confirmed',
+          'PAYMENT_COMPLETED', 'payment_completed', 'PAYMENT_SETTLED', 'payment_settled', 'Settled', 'settled',
+          'RESOLVED', 'resolved', 'PAID', 'paid', 'CLOSED', 'closed', 'DONE', 'done',
+        ],
+      };
+    } else if (['CANCELLED', 'CANCELED', 'REJECTED', 'DECLINED', 'ABORTED'].includes(s)) {
+      query.status = {
+        $in: ['CANCELLED', 'cancelled', 'Cancelled', 'CANCELED', 'canceled', 'DECLINED', 'declined', 'Declined', 'REJECTED', 'rejected', 'Rejected', 'ABORTED', 'aborted'],
+      };
+    } else if (['FAILED', 'EXPIRED', 'TIMED_OUT', 'NO_WORKER_FOUND'].includes(s)) {
+      query.status = {
+        $in: ['FAILED', 'failed', 'Failed', 'EXPIRED', 'expired', 'Expired', 'TIMED_OUT', 'timed_out', 'NO_WORKER_FOUND', 'no_worker_found'],
+      };
+    } else if (s === 'UNKNOWN') {
+      const knownVariants = [
+        ...CANONICAL_ACTIVE_STATUS_VARIANTS,
+        ...CANONICAL_COMPLETED_STATUS_VARIANTS,
+        ...CANONICAL_CANCELLED_STATUS_VARIANTS,
+        'FAILED', 'failed', 'Failed', 'EXPIRED', 'expired', 'Expired', 'TIMED_OUT', 'NO_WORKER_FOUND',
+        'DRAFT', 'INITIATED', 'NEW', 'MATCHED', 'DISPATCHED', 'EN_ROUTE', 'ENROUTE', 'REACHED', 'ONGOING',
+        'CANCELED', 'ABORTED', 'PAID', 'CLOSED', 'DONE',
+      ];
+      query.status = { $nin: knownVariants };
     } else {
       query.status = new RegExp(`^${escapeRegex(String(status).trim().slice(0, 100))}$`, 'i');
     }
