@@ -154,9 +154,12 @@ async function connectFinanceDb(options = {}) {
       `[Finance MongoDB] Connecting: source=${diag.source}, host=${diag.host}, db=${diag.dbName}, scheme=${diag.scheme}, hasAuthSource=${diag.hasAuthSource}, queryKeys=[${diag.queryKeys.join(',')}], uriLength=${diag.uriLength}`
     );
 
+    const totalWorkers = Math.max(1, parseInt(process.env.CLUSTER_TOTAL_WORKERS || '1', 10));
+    const configuredFinMax = Math.max(5, parseInt(process.env.FINANCE_DB_MAX_POOL_SIZE || '15', 10));
+    const configuredFinMin = Math.max(1, parseInt(process.env.FINANCE_DB_MIN_POOL_SIZE || '2', 10));
     const conn = mongoose.createConnection(targetUri, {
-      maxPoolSize: 25,
-      minPoolSize: 2,
+      maxPoolSize: Math.max(5, Math.floor(configuredFinMax / totalWorkers)),
+      minPoolSize: Math.max(1, Math.floor(configuredFinMin / totalWorkers)),
       serverSelectionTimeoutMS: options.serverSelectionTimeoutMS || (isProduction ? 15000 : 8000),
       socketTimeoutMS: 45000,
       autoIndex: !isProduction,

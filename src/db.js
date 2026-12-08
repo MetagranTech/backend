@@ -204,9 +204,11 @@ async function connectDb() {
 
     const rawUri = process.env.MONGODB_URI || process.env.MONGO_URI || (!isProduction ? 'mongodb://127.0.0.1:27017/homestepin' : '');
     const requestedUri = sanitizeMongoUri(rawUri);
-    const totalWorkers = parseInt(process.env.CLUSTER_TOTAL_WORKERS || '1', 10);
-    const maxPoolSize = Math.max(15, Math.floor(100 / totalWorkers));
-    const minPoolSize = Math.max(2, Math.floor(10 / totalWorkers));
+    const totalWorkers = Math.max(1, parseInt(process.env.CLUSTER_TOTAL_WORKERS || '1', 10));
+    const configuredMaxPool = Math.max(10, parseInt(process.env.DB_MAX_POOL_SIZE || (isProduction ? '25' : '50'), 10));
+    const configuredMinPool = Math.max(1, parseInt(process.env.DB_MIN_POOL_SIZE || '2', 10));
+    const maxPoolSize = Math.max(10, Math.floor(configuredMaxPool / totalWorkers));
+    const minPoolSize = Math.max(1, Math.floor(configuredMinPool / totalWorkers));
 
     const diag = getSafeUriDiagnostics(rawUri, requestedUri);
 

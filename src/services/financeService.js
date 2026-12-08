@@ -371,6 +371,9 @@ async function processSingleOutboxEvent(job) {
   return { synced: true, bookingId, grossAmount, commissionAmount, netAmount };
 }
 
+const FINANCE_OUTBOX_WORKER_ID = `fin_worker_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
+const FINANCE_OUTBOX_LOCK_TIMEOUT_MS = Number(process.env.FINANCE_OUTBOX_LOCK_TIMEOUT_MS || 60000);
+
 async function processFinanceOutbox() {
   if (activeFinanceOutboxPromise) {
     financeOutboxNeedsAnotherPass = true;
@@ -392,36 +395,69 @@ async function processFinanceOutbox() {
       do {
         financeOutboxNeedsAnotherPass = false;
         const now = new Date();
-        const pendingJobs = await FinanceOutbox.find({
-          status: { $in: ['PENDING', 'FAILED'] },
-          nextRetryAt: { $lte: now },
-          attempts: { $lt: 20 },
-        })
-          .sort({ createdAt: 1 })
-          .limit(50);
+        const staleLockThreshold = new Date(Date.now() - FINANCE_OUTBOX_LOCK_TIMEOUT_MS);
 
-        for (const job of pendingJobs) {
+        // Recover abandoned locks from crashed/restarted instances
+        await FinanceOutbox.updateMany(
+          {
+            status: 'PROCESSING',
+            lockedAt: { $lt: staleLockThreshold },
+            attempts: { $lt: 20 },
+          },
+          {
+            $set: {
+              status: 'PENDING',
+              lockedBy: null,
+              lockedAt: null,
+              lastError: 'Recovered from stale finance outbox lock after processor restart',
+            },
+          }
+        );
+
+        const BATCH_SIZE = 50;
+        for (let i = 0; i < BATCH_SIZE; i++) {
           const locked = await FinanceOutbox.findOneAndUpdate(
-            { _id: job._id, status: { $in: ['PENDING', 'FAILED'] } },
-            { $set: { status: 'PROCESSING' }, $inc: { attempts: 1 } },
-            { new: true }
+            {
+              status: { $in: ['PENDING', 'FAILED'] },
+              nextRetryAt: { $lte: now },
+              attempts: { $lt: 20 },
+            },
+            {
+              $set: {
+                status: 'PROCESSING',
+                lockedBy: FINANCE_OUTBOX_WORKER_ID,
+                lockedAt: new Date(),
+              },
+              $inc: { attempts: 1 },
+            },
+            { returnDocument: 'after', sort: { nextRetryAt: 1, createdAt: 1 } }
           );
-          if (!locked) continue;
+          if (!locked) break;
 
           try {
             await processSingleOutboxEvent(locked);
             await FinanceOutbox.updateOne(
-              { _id: locked._id },
-              { $set: { status: 'SYNCED', syncedAt: new Date(), lastError: null } }
+              { _id: locked._id, lockedBy: FINANCE_OUTBOX_WORKER_ID, status: 'PROCESSING' },
+              {
+                $set: {
+                  status: 'SYNCED',
+                  syncedAt: new Date(),
+                  lockedBy: null,
+                  lockedAt: null,
+                  lastError: null,
+                },
+              }
             );
             processed++;
           } catch (err) {
             const delayMs = Math.min(300000, Math.pow(2, locked.attempts) * 1000);
             await FinanceOutbox.updateOne(
-              { _id: locked._id },
+              { _id: locked._id, lockedBy: FINANCE_OUTBOX_WORKER_ID },
               {
                 $set: {
                   status: 'FAILED',
+                  lockedBy: null,
+                  lockedAt: null,
                   lastError: err.message,
                   nextRetryAt: new Date(Date.now() + delayMs),
                 },

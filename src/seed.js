@@ -36,15 +36,13 @@ async function bootstrapSystemDefaults() {
   ];
 
   for (const cat of defaultCategories) {
-    const existing = await Category.findOne({
-      $or: [
-        { name: cat.name },
-        { slug: cat.slug },
-      ],
+    await Category.updateOne(
+      { $or: [{ name: cat.name }, { slug: cat.slug }] },
+      { $setOnInsert: cat },
+      { upsert: true }
+    ).catch((err) => {
+      if (err?.code !== 11000) throw err;
     });
-    if (!existing) {
-      await Category.create(cat);
-    }
   }
 
   // 2. Services
@@ -60,14 +58,14 @@ async function bootstrapSystemDefaults() {
   ];
 
   for (const srv of defaultServices) {
-    const existing = await Service.findOne({ customId: srv.customId });
-    if (!existing) {
-      await Service.create(srv);
-    } else {
-      await Service.updateOne({ customId: srv.customId }, { $set: { is_visible: existing.is_visible !== undefined ? existing.is_visible : true, displayOrder: existing.displayOrder || srv.displayOrder } });
-    }
+    await Service.updateOne(
+      { customId: srv.customId },
+      { $setOnInsert: srv },
+      { upsert: true }
+    ).catch((err) => {
+      if (err?.code !== 11000) throw err;
+    });
   }
-  await Service.updateMany({ is_visible: { $exists: false } }, { $set: { is_visible: true } });
 
   // 3. Coupons (Only seeded if explicitly requested via SEED_DEFAULT_COUPONS=true)
   if (process.env.SEED_DEFAULT_COUPONS === 'true') {
@@ -79,21 +77,24 @@ async function bootstrapSystemDefaults() {
       { code: 'FIRST100', title: 'First Booking Special', description: 'Special ₹100 discount for valued customers', amount: 100, percent: 15, minOrderAmount: 350, maxDiscount: 150, is_visible: true, active: true, displayOrder: 5 },
     ];
     for (const c of defaultCoupons) {
-      const existing = await Coupon.findOne({ code: c.code });
-      if (!existing) {
-        await Coupon.create(c);
-      } else {
-        await Coupon.updateOne({ code: c.code }, { $set: { is_visible: existing.is_visible !== undefined ? existing.is_visible : true, displayOrder: existing.displayOrder || c.displayOrder } });
-      }
+      await Coupon.updateOne(
+        { code: c.code },
+        { $setOnInsert: c },
+        { upsert: true }
+      ).catch((err) => {
+        if (err?.code !== 11000) throw err;
+      });
     }
-    await Coupon.updateMany({ is_visible: { $exists: false } }, { $set: { is_visible: true } });
   }
 
   // 4. Platform Settings
-  const existingSetting = await PlatformSetting.findOne({ key: 'global_config' });
-  if (!existingSetting) {
-    await PlatformSetting.create({ key: 'global_config' });
-  }
+  await PlatformSetting.updateOne(
+    { key: 'global_config' },
+    { $setOnInsert: { key: 'global_config' } },
+    { upsert: true }
+  ).catch((err) => {
+    if (err?.code !== 11000) throw err;
+  });
 
   // 5. System Administrator Accounts Initialization
   const isProduction = process.env.NODE_ENV === 'production';

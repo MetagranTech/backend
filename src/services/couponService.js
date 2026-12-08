@@ -53,7 +53,7 @@ async function isFirstTimeCustomer(customerId) {
  * @param {object} [context]
  * @returns {{ valid: boolean, discount: number, originalAmount: number, finalAmount: number, discountText: string, error?: string }}
  */
-function calculateCouponDiscount(coupon, subtotal, { service = 'all', category = 'all' } = {}) {
+function calculateCouponDiscount(coupon, subtotal, { service = 'all', category = 'all', tax = 0, fees = 0 } = {}) {
   const minRequired = coupon.minOrderAmount || (coupon.amount ? coupon.amount * 4 : 299);
   if (subtotal < minRequired) {
     return {
@@ -67,26 +67,37 @@ function calculateCouponDiscount(coupon, subtotal, { service = 'all', category =
     };
   }
 
-  if (coupon.applicableCategory && coupon.applicableCategory !== 'all' && category && category !== 'all' && coupon.applicableCategory !== category) {
+  const normalizedCat = String(category || 'all').trim().toLowerCase();
+  const normalizedSvc = String(service || 'all').trim().toLowerCase();
+
+  const allowedCats = Array.isArray(coupon.eligibleCategories) && coupon.eligibleCategories.length > 0
+    ? coupon.eligibleCategories.map(c => String(c).trim().toLowerCase())
+    : (coupon.applicableCategory && coupon.applicableCategory !== 'all' ? [String(coupon.applicableCategory).trim().toLowerCase()] : []);
+
+  if (allowedCats.length > 0 && normalizedCat !== 'all' && !allowedCats.includes(normalizedCat)) {
     return {
       valid: false,
       discount: 0,
       originalAmount: subtotal,
       finalAmount: subtotal,
       discountText: '₹0',
-      error: `Coupon ${coupon.code} is only valid for category "${coupon.applicableCategory}".`,
+      error: `Coupon ${coupon.code} is not valid for category "${category}".`,
       code: 'CATEGORY_MISMATCH',
     };
   }
 
-  if (coupon.applicableService && coupon.applicableService !== 'all' && service && service !== 'all' && coupon.applicableService !== service) {
+  const allowedSvcs = Array.isArray(coupon.eligibleServices) && coupon.eligibleServices.length > 0
+    ? coupon.eligibleServices.map(s => String(s).trim().toLowerCase())
+    : (coupon.applicableService && coupon.applicableService !== 'all' ? [String(coupon.applicableService).trim().toLowerCase()] : []);
+
+  if (allowedSvcs.length > 0 && normalizedSvc !== 'all' && !allowedSvcs.includes(normalizedSvc)) {
     return {
       valid: false,
       discount: 0,
       originalAmount: subtotal,
       finalAmount: subtotal,
       discountText: '₹0',
-      error: `Coupon ${coupon.code} is only valid for service "${coupon.applicableService}".`,
+      error: `Coupon ${coupon.code} is not valid for service "${service}".`,
       code: 'SERVICE_MISMATCH',
     };
   }
@@ -100,10 +111,12 @@ function calculateCouponDiscount(coupon, subtotal, { service = 'all', category =
     discount = Math.min(maxCap, Math.round((subtotal * rate) / 100));
   } else {
     const flatAmount = coupon.amount || coupon.discountValue || 0;
-    discount = Math.min(subtotal, flatAmount);
+    discount = Math.min(subtotal, Math.round(flatAmount));
   }
 
+  discount = Math.max(0, Math.min(subtotal, discount));
   const finalAmount = Math.max(0, subtotal - discount);
+  const finalPayableAmount = Math.max(0, finalAmount + (Number(tax) || 0) + (Number(fees) || 0));
 
   return {
     valid: true,
@@ -111,6 +124,14 @@ function calculateCouponDiscount(coupon, subtotal, { service = 'all', category =
     originalAmount: subtotal,
     finalAmount,
     discountText: `₹${discount}`,
+    breakdown: {
+      serviceSubtotal: subtotal,
+      eligibleAmount: subtotal,
+      couponDiscount: discount,
+      tax: Number(tax) || 0,
+      fees: Number(fees) || 0,
+      finalPayableAmount,
+    },
   };
 }
 
@@ -119,12 +140,24 @@ function calculateCouponDiscount(coupon, subtotal, { service = 'all', category =
  * @param {object} params
  * @returns {Promise<object>}
  */
-async function validateCouponCode({ code, customerId = null, subtotal = 0, service = 'all', category = 'all' }) {
+async function validateCouponCode({
+  code,
+  customerId = null,
+  subtotal = 0,
+  service = 'all',
+  category = 'all',
+  paymentMethod = null,
+  existingAppliedCodes = [],
+  bookingId = null,
+}) {
   if (!code || typeof code !== 'string') {
     return { valid: false, error: 'Coupon code is required.', code: 'CODE_REQUIRED' };
   }
 
-  const upperCode = code.trim().toUpperCase();
+  const upperCode = code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (!upperCode) {
+    return { valid: false, error: 'Invalid coupon code format.', code: 'INVALID_COUPON' };
+  }
   const coupon = await Coupon.findOne({ code: upperCode });
 
   if (!coupon) {
@@ -160,6 +193,18 @@ async function validateCouponCode({ code, customerId = null, subtotal = 0, servi
     };
   }
 
+  // Stacking policy check
+  const otherCodes = (Array.isArray(existingAppliedCodes) ? existingAppliedCodes : [])
+    .map(c => String(c || '').trim().toUpperCase())
+    .filter(c => c && c !== upperCode);
+  if (otherCodes.length > 0 && !coupon.allowStacking) {
+    return {
+      valid: false,
+      error: `Coupon ${upperCode} cannot be combined with another coupon.`,
+      code: 'STACKING_NOT_ALLOWED',
+    };
+  }
+
   // Global usage limit check
   if (coupon.usageLimit > 0 && coupon.usageCount >= coupon.usageLimit) {
     return {
@@ -167,6 +212,39 @@ async function validateCouponCode({ code, customerId = null, subtotal = 0, servi
       error: `Coupon ${upperCode} has reached its maximum usage limit.`,
       code: 'USAGE_LIMIT_REACHED',
     };
+  }
+
+  // Payment method restriction check
+  if (Array.isArray(coupon.paymentMethods) && coupon.paymentMethods.length > 0 && paymentMethod) {
+    const allowedMethods = coupon.paymentMethods.map(m => String(m).trim().toUpperCase());
+    const reqMethod = String(paymentMethod).trim().toUpperCase();
+    if (!allowedMethods.includes(reqMethod)) {
+      return {
+        valid: false,
+        error: `Coupon ${upperCode} is not available for ${paymentMethod} payment.`,
+        code: 'PAYMENT_METHOD_NOT_ELIGIBLE',
+      };
+    }
+  }
+
+  // Customer-specific restriction check
+  if (Array.isArray(coupon.eligibleCustomerIds) && coupon.eligibleCustomerIds.length > 0) {
+    if (!customerId) {
+      return {
+        valid: false,
+        error: `Please log in to check eligibility for coupon ${upperCode}.`,
+        code: 'CUSTOMER_NOT_ELIGIBLE',
+      };
+    }
+    const candidateIds = await resolveCustomerCandidateIds(customerId);
+    const allowedSet = new Set(coupon.eligibleCustomerIds.map(String));
+    if (!candidateIds.some(id => allowedSet.has(String(id)))) {
+      return {
+        valid: false,
+        error: `Coupon ${upperCode} is not available for your account.`,
+        code: 'CUSTOMER_NOT_ELIGIBLE',
+      };
+    }
   }
 
   // First-order coupon restriction (e.g. FIRST100)
@@ -184,6 +262,41 @@ async function validateCouponCode({ code, customerId = null, subtotal = 0, servi
         valid: false,
         error: `Coupon ${upperCode} is exclusively valid for first-time customers.`,
         code: 'FIRST_ORDER_ONLY',
+      };
+    }
+  }
+
+  // Existing-customer offer restriction
+  if (coupon.existingCustomerOnly) {
+    if (!customerId) {
+      return {
+        valid: false,
+        error: `Please log in to apply returning-customer coupon ${upperCode}.`,
+        code: 'EXISTING_CUSTOMER_ONLY',
+      };
+    }
+    const isNew = await isFirstTimeCustomer(customerId);
+    if (isNew) {
+      return {
+        valid: false,
+        error: `Coupon ${upperCode} is only available for existing customers with prior bookings.`,
+        code: 'EXISTING_CUSTOMER_ONLY',
+      };
+    }
+  }
+
+  // Same-booking duplicate redemption guard
+  if (bookingId) {
+    const alreadyOnBooking = await CouponUsage.findOne({
+      couponCode: coupon.code,
+      bookingId: String(bookingId),
+      status: 'redeemed',
+    }).lean();
+    if (alreadyOnBooking) {
+      return {
+        valid: false,
+        error: `Coupon ${upperCode} is already redeemed on this booking.`,
+        code: 'COUPON_ALREADY_REDEEMED',
       };
     }
   }
@@ -230,13 +343,16 @@ async function validateCouponCode({ code, customerId = null, subtotal = 0, servi
     description: coupon.description,
     discountType: coupon.discountType,
     discountValue: coupon.discountValue,
+    maxDiscount: coupon.maxDiscount,
     discount: calc.discount,
     discountText: calc.discountText,
     originalAmount: calc.originalAmount,
     finalAmount: calc.finalAmount,
+    breakdown: calc.breakdown,
     minOrderAmount: coupon.minOrderAmount,
-    maxDiscount: coupon.maxDiscount,
     newCustomerOnly: Boolean(coupon.newCustomerOnly),
+    existingCustomerOnly: Boolean(coupon.existingCustomerOnly),
+    allowStacking: Boolean(coupon.allowStacking),
     message: `Coupon ${coupon.code} applied! You save ${calc.discountText}.`,
   };
 }
@@ -246,7 +362,16 @@ async function validateCouponCode({ code, customerId = null, subtotal = 0, servi
  * @param {object} params
  * @returns {Promise<object>}
  */
-async function reserveCoupon({ code, customerId, subtotal, service = 'all', category = 'all', reservationTtlMinutes = 10 }) {
+async function reserveCoupon({
+  code,
+  customerId,
+  subtotal,
+  service = 'all',
+  category = 'all',
+  paymentMethod = null,
+  existingAppliedCodes = [],
+  reservationTtlMinutes = 10,
+}) {
   if (!customerId) {
     throw { status: 401, message: 'Customer authentication required to reserve a coupon.', code: 'AUTH_REQUIRED' };
   }
@@ -269,6 +394,8 @@ async function reserveCoupon({ code, customerId, subtotal, service = 'all', cate
     subtotal,
     service,
     category,
+    paymentMethod,
+    existingAppliedCodes,
   });
 
   if (!validation.valid) {

@@ -24,10 +24,13 @@ const financeOutboxSchema = new mongoose.Schema(
     nextRetryAt: { type: Date, default: Date.now, index: true },
     lastError: { type: String, default: null },
     syncedAt: { type: Date, default: null },
+    lockedBy: { type: String, default: null, index: true },
+    lockedAt: { type: Date, default: null, index: true },
   },
   { timestamps: true }
 );
 
-financeOutboxSchema.index({ status: 1, nextRetryAt: 1 });
+financeOutboxSchema.index({ status: 1, nextRetryAt: 1, lockedAt: 1 });
+financeOutboxSchema.index({ status: 1, lockedAt: 1 });
 
 module.exports = mongoose.model('FinanceOutbox', financeOutboxSchema);

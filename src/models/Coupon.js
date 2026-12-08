@@ -13,13 +13,18 @@ const couponSchema = new mongoose.Schema(
     minOrderAmount: { type: Number, default: 299 },
     applicableService: { type: String, default: 'all' },
     applicableCategory: { type: String, default: 'all' },
+    eligibleServices: { type: [String], default: [] },
+    eligibleCategories: { type: [String], default: [] },
     startDate: { type: Date, default: null },
     expiresAt: { type: Date, default: null },
     usageLimit: { type: Number, default: 0 }, // 0 = unlimited global redemptions
     perUserLimit: { type: Number, default: 1 }, // default 1 use per customer
     usageCount: { type: Number, default: 0 },
     newCustomerOnly: { type: Boolean, default: false, index: true }, // Only valid for first-time customers
+    existingCustomerOnly: { type: Boolean, default: false, index: true }, // Only valid for returning customers
+    eligibleCustomerIds: { type: [String], default: [] }, // Customer-specific whitelist when non-empty
     paymentMethods: { type: [String], default: [] }, // e.g. ['ONLINE', 'COD'] or empty for all
+    allowStacking: { type: Boolean, default: false }, // Whether coupon can combine with another coupon
     displayOrder: { type: Number, default: 0, index: true },
     terms: { type: mongoose.Schema.Types.Mixed, default: '' },
     is_visible: { type: Boolean, default: true, index: true },

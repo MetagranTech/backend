@@ -71,7 +71,8 @@ const {
 const warrantyService = require('./src/services/warrantyService');
 const complaintService = require('./src/services/complaintService');
 const financeService = require('./src/services/financeService');
-const { connectFinanceDb, getFinanceDbHealth } = require('./src/financeDb');
+const { connectFinanceDb, disconnectFinanceDb, getFinanceDbHealth } = require('./src/financeDb');
+const sharedState = require('./src/services/sharedState');
 const { reverseGeocode, geocodeAddress, searchPlaces, searchNearby, calculateRouteAndETA } = require('./src/geo');
 const OtpChallenge = require('./src/models/OtpChallenge');
 const { sendOtpEmail, sendPasswordResetEmail, maskEmail, getEmailDeliveryEligibility, assertProductionSafety } = require('./src/services/emailService');
@@ -90,13 +91,18 @@ const couponService = require('./src/services/couponService');
 const reportingService = require('./src/services/reportingService');
 const cloudinaryService = require('./src/services/cloudinaryService');
 const { handleServiceImageUpload } = require('./src/middleware/serviceImageUpload');
+const categoryEligibility = require('./src/services/categoryEligibility');
 
 // One signing secret is used by HTTP and WebSocket authentication.  Config refuses
 // development fallbacks when NODE_ENV=production.
 const JWT_SECRET = config.jwtAccessSecret;
 
 const app = express();
+// Trust Render/Cloudflare reverse-proxy hop(s) so req.ip reflects the real client IP
+app.set('trust proxy', Number.isFinite(Number(process.env.TRUST_PROXY_HOPS)) ? Number(process.env.TRUST_PROXY_HOPS) : 1);
 const server = http.createServer(app);
+let isShuttingDown = false;
+let wssInstance = null;
 
 // ── Helper: DB Entity Finders ─────────────────────────────────────────
 async function findBookingById(id) {
@@ -175,60 +181,30 @@ async function getEligibleWorkerCandidates(service, category) {
     return cached.workers;
   }
 
-  const sNorm = (service || '').trim();
-  const cNorm = (category || '').trim();
-  const sWords = sNorm.toLowerCase().split(/\s+/).filter(w => w.length > 2);
-  const cWords = cNorm.toLowerCase().split(/\s+/).filter(w => w.length > 2);
-  const keywords = Array.from(new Set([...sWords, ...cWords]));
-
-  const serviceMatchingConditions = [
-    { services: { $in: [service, category] } },
-    { approvedServices: { $in: [service, category] } },
-    ...(sNorm ? [{ services: { $elemMatch: { $regex: new RegExp(escapeRegex(sNorm), 'i') } } }] : []),
-    ...(cNorm ? [{ services: { $elemMatch: { $regex: new RegExp(escapeRegex(cNorm), 'i') } } }] : []),
-    ...(sNorm ? [{ approvedServices: { $elemMatch: { $regex: new RegExp(escapeRegex(sNorm), 'i') } } }] : []),
-    ...(cNorm ? [{ approvedServices: { $elemMatch: { $regex: new RegExp(escapeRegex(cNorm), 'i') } } }] : []),
-    ...keywords.map(kw => ({ services: { $elemMatch: { $regex: new RegExp(escapeRegex(kw), 'i') } } })),
-    ...keywords.map(kw => ({ approvedServices: { $elemMatch: { $regex: new RegExp(escapeRegex(kw), 'i') } } })),
-    { services: { $size: 0 } },
-    { services: { $exists: false } },
-    { services: { $in: ['All', 'all', 'General', 'Home Service'] } },
-  ];
+  // Ensure service catalog cache is warm for category/service resolution
+  await getCachedService(service).catch(() => null);
+  const catalogList = Array.from(serviceCatalogCache.values());
+  const bookingProbe = { service, category };
 
   const baseWorkerQuery = {
     role: { $in: ['worker', 'partner'] },
-    status: { $in: ['active', 'approved'] },
+    status: 'active',
   };
 
-  // 1. First priority: active workers matching service who are currently marked online
-  let workers = await User.find({
-    ...baseWorkerQuery,
-    online: true,
-    $or: serviceMatchingConditions,
-  })
-    .select('_id customId employeeId name phone latitude longitude serviceRadiusKm online pushSubscriptions services approvedServices')
+  const allActiveWorkers = await User.find(baseWorkerQuery)
+    .select('_id customId employeeId name phone latitude longitude serviceArea serviceRadiusKm online pushSubscriptions services approvedServices pendingServices approvedCategories categorySkills skillsManaged status role')
     .lean();
 
-  // 2. Second priority: if no online workers match, include all active workers matching service
-  // (Push notifications exist to wake up and notify backgrounded/offline workers on their devices!)
-  if (!workers || workers.length === 0) {
-    workers = await User.find({
-      ...baseWorkerQuery,
-      $or: serviceMatchingConditions,
-    })
-      .select('_id customId employeeId name phone latitude longitude serviceRadiusKm online pushSubscriptions services approvedServices')
-      .lean();
-    console.log(`[WORKER_DISCOVERY] Expanded to offline/background workers for service="${service}": found ${workers?.length || 0}`);
-  }
+  const categoryMatched = (allActiveWorkers || []).filter(
+    w => categoryEligibility.isWorkerEligibleForBookingCategory(w, bookingProbe, catalogList) && isWorkerServiceAreaValid(w)
+  );
 
-  // 3. Safety Net: In HomeStepIn's primary service city (Trichy), if service matching returned 0,
-  // notify all active approved partners in the area so no customer booking is ever dropped without alerts
-  if (!workers || workers.length === 0) {
-    workers = await User.find(baseWorkerQuery)
-      .select('_id customId employeeId name phone latitude longitude serviceRadiusKm online pushSubscriptions services approvedServices')
-      .lean();
-    console.log(`[WORKER_DISCOVERY_SAFETY_NET] Fallback to all active partners in service area: found ${workers?.length || 0}`);
-  }
+  // Prioritize online approved partners; if none online, return offline approved partners in the SAME category only.
+  // Never fall back to partners from other categories.
+  const onlineMatched = categoryMatched.filter(w => w.online === true);
+  const workers = onlineMatched.length > 0 ? onlineMatched : categoryMatched;
+
+  console.log(`[WORKER_DISCOVERY] service="${service}" category="${category}" onlineMatched=${onlineMatched.length} totalCategoryMatched=${categoryMatched.length}`);
 
   workerCandidateCache.set(cacheKey, { workers, ts: now });
   return workers;
@@ -499,15 +475,18 @@ function broadcastToRoom(roomName, payload, excludeSocket = null, broadcastToClu
     }
   }
 
-  // Cross-worker cluster WebSocket fanout via Node.js IPC
-  if (broadcastToCluster && typeof process.send === 'function') {
-    try {
-      process.send({
-        type: 'CLUSTER_WS_BROADCAST',
-        roomName,
-        payload,
-      });
-    } catch (e) {}
+  // Cross-worker cluster WebSocket fanout via Node.js IPC + Cross-instance Redis Pub/Sub
+  if (broadcastToCluster) {
+    if (typeof process.send === 'function') {
+      try {
+        process.send({
+          type: 'CLUSTER_WS_BROADCAST',
+          roomName,
+          payload,
+        });
+      } catch (e) {}
+    }
+    sharedState.publishWsRoomBroadcast(roomName, payload).catch(() => {});
   }
 }
 
@@ -516,7 +495,7 @@ function broadcastToRoom(roomName, payload, excludeSocket = null, broadcastToClu
  * Ensures that if a user has multiple aliases (sub, customId, _id) or multiple sockets,
  * each active socket receives the message exactly once, eliminating duplicate WebRTC signaling.
  */
-function broadcastToUsers(userIds, payload, excludeSocket = null) {
+function broadcastToUsers(userIds, payload, excludeSocket = null, broadcastToCluster = true) {
   const rawList = Array.isArray(userIds) ? userIds : [userIds];
   const targetIds = rawList.filter(Boolean).map(String);
   if (targetIds.length === 0) return;
@@ -537,6 +516,10 @@ function broadcastToUsers(userIds, payload, excludeSocket = null) {
         }
       }
     }
+  }
+
+  if (broadcastToCluster) {
+    sharedState.publishWsUsersBroadcast(targetIds, payload).catch(() => {});
   }
 }
 
@@ -1566,10 +1549,9 @@ app.use((req, res, next) => {
 });
 
 // ── Rate Limiting & Brute-Force Protection ─────────────────────────────
-const rateLimitStore = new Map();
 
 function createRateLimiter(maxRequests = 100, windowMs = 60000) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     // SECURITY: Production NEVER permits any rate limit bypass headers under any circumstances
     const isProduction = (process.env.NODE_ENV || '').toLowerCase() === 'production';
     
@@ -1589,26 +1571,24 @@ function createRateLimiter(maxRequests = 100, windowMs = 60000) {
       }
     }
 
-    const ip = req.ip || req.connection?.remoteAddress || '127.0.0.1';
-
+    const trustCf = process.env.TRUST_CLOUDFLARE_HEADERS === 'true' && Boolean(req.headers['cf-ray']);
+    const cfIp = trustCf && typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
+    const ip = cfIp || req.ip || req.connection?.remoteAddress || '127.0.0.1';
     const key = `${ip}_${req.baseUrl || req.path}`;
-    const now = Date.now();
 
-    let entry = rateLimitStore.get(key);
-    if (!entry || now > entry.resetAt) {
-      entry = { count: 1, resetAt: now + windowMs };
-      rateLimitStore.set(key, entry);
-    } else {
-      entry.count += 1;
-      if (entry.count > maxRequests) {
+    try {
+      const result = await sharedState.checkRateLimit(key, maxRequests, windowMs);
+      if (!result.allowed) {
         return res.status(429).json({
           error: 'Too many requests. Please slow down.',
           code: 'RATE_LIMIT_EXCEEDED',
-          retryAfterMs: entry.resetAt - now,
+          retryAfterMs: result.retryAfterMs,
         });
       }
+      return next();
+    } catch (err) {
+      return next();
     }
-    next();
   };
 }
 
@@ -2141,8 +2121,10 @@ async function processOutboxQueue() {
 }
 
 // Background poller for durable outbox recovery and periodic discrepancy reconciler
-setInterval(processOutboxQueue, 15000).unref();
-setInterval(reconcileOutboxDiscrepancies, 60000).unref();
+const outboxInterval = setInterval(processOutboxQueue, 15000);
+outboxInterval.unref();
+const reconcileInterval = setInterval(reconcileOutboxDiscrepancies, 60000);
+reconcileInterval.unref();
 
 // ── Financial Audit & Ledger Helpers ─────────────────────────────────
 async function logFinancialAudit(event, bookingId, actorId, actorRole, amount, details = {}) {
@@ -2453,7 +2435,7 @@ async function authRequired(req, res, next) {
       conditions.push({ customId: payload.customId });
     }
 
-    const user = await User.findOne({ $or: conditions }).select('_id customId role status email isSystemSuperAdmin adminRole name tokenVersion');
+    const user = await User.findOne({ $or: conditions }).select('_id customId role status email isSystemSuperAdmin adminRole name tokenVersion').lean();
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -4258,7 +4240,7 @@ const catalogCache = {
   bannersExp: 0,
 };
 
-function invalidateCatalogCache() {
+function invalidateCatalogCache(broadcast = true) {
   catalogCache.services = null;
   catalogCache.servicesExp = 0;
   catalogCache.categories = null;
@@ -4269,6 +4251,9 @@ function invalidateCatalogCache() {
     serviceCatalogCache.clear();
   }
   serviceCatalogLoadedAt = 0;
+  if (broadcast) {
+    sharedState.publishCacheInvalidation('catalog').catch(() => {});
+  }
 }
 
 app.get('/api/services', async (req, res) => {
@@ -5703,8 +5688,10 @@ app.get(['/api/coupons', '/api/coupons/available'], async (req, res) => {
   return res.json(result);
 });
 
-app.post('/api/coupons/validate', optionalAuth, async (req, res) => {
-  const { code, service, category, amount, orderAmount } = req.body;
+const couponRateLimiter = createRateLimiter(process.env.COUPON_RATE_LIMIT ? parseInt(process.env.COUPON_RATE_LIMIT, 10) : 40, 60000);
+
+app.post('/api/coupons/validate', couponRateLimiter, optionalAuth, async (req, res) => {
+  const { code, service, category, amount, orderAmount, paymentMethod, existingAppliedCodes } = req.body;
   if (!code) return res.status(400).json({ valid: false, error: 'Coupon code is required.', message: 'Coupon code is required.' });
 
   const requestingCustomerId = req.auth?.sub || null;
@@ -5716,6 +5703,8 @@ app.post('/api/coupons/validate', optionalAuth, async (req, res) => {
     subtotal,
     service: service || 'all',
     category: category || 'all',
+    paymentMethod: paymentMethod || null,
+    existingAppliedCodes: Array.isArray(existingAppliedCodes) ? existingAppliedCodes : [],
   });
 
   if (!result.valid) {
@@ -5725,8 +5714,8 @@ app.post('/api/coupons/validate', optionalAuth, async (req, res) => {
   return res.json(result);
 });
 
-app.post(['/api/coupons/apply', '/api/coupons/reserve'], authRequired, async (req, res) => {
-  const { code, service, category, amount, orderAmount, reservationTtlMinutes } = req.body;
+app.post(['/api/coupons/apply', '/api/coupons/reserve'], couponRateLimiter, authRequired, async (req, res) => {
+  const { code, service, category, amount, orderAmount, paymentMethod, existingAppliedCodes, reservationTtlMinutes } = req.body;
   if (!code) return res.status(400).json({ error: 'Coupon code is required.', message: 'Coupon code is required.' });
 
   const requestingCustomerId = req.auth.sub;
@@ -5739,6 +5728,8 @@ app.post(['/api/coupons/apply', '/api/coupons/reserve'], authRequired, async (re
       subtotal,
       service: service || 'all',
       category: category || 'all',
+      paymentMethod: paymentMethod || null,
+      existingAppliedCodes: Array.isArray(existingAppliedCodes) ? existingAppliedCodes : [],
       reservationTtlMinutes: reservationTtlMinutes || 10,
     });
     return res.json(reservation);
@@ -6674,14 +6665,61 @@ async function handleCreateBooking(req, res) {
           type: 'NEW_JOB_OFFER',
           job: jobOfferPayload,
         });
+        broadcastToRoom(workerRoom, {
+          type: 'NEW_JOB_AVAILABLE',
+          booking: jobOfferPayload,
+        });
       }
       processOutboxQueue();
+    });
+  } else {
+    // No eligible partner exists for this category/area -> mark awaiting assignment & notify Admin
+    await Booking.updateOne(
+      { _id: newBooking._id },
+      {
+        $push: {
+          history: {
+            from: newBooking.status,
+            to: newBooking.status,
+            by: 'SYSTEM',
+            role: 'system',
+            at: new Date(),
+            action: 'AWAITING_ASSIGNMENT',
+            note: `No active approved partner found for category "${newBooking.category || newBooking.service}".`,
+          },
+        },
+      }
+    ).catch(() => {});
+
+    try {
+      const admins = await User.find({ role: 'admin', status: 'active' }).select('_id customId').lean();
+      for (const adm of admins) {
+        await createAndDispatchNotification({
+          recipientId: adm._id ? adm._id.toString() : adm.customId,
+          eventId: `evt_awaiting_assign_${newBooking.customId}_${adm._id}`,
+          type: 'BOOKING_AWAITING_ASSIGNMENT',
+          priority: 'HIGH',
+          title: 'Booking Awaiting Partner Assignment',
+          body: `No eligible partner in "${newBooking.category || newBooking.service}" for booking #${newBooking.customId}.`,
+          bookingId: newBooking.customId,
+        });
+      }
+    } catch (_) {}
+
+    broadcastToAdmins({
+      type: 'BOOKING_AWAITING_ASSIGNMENT',
+      bookingId: newBooking.customId,
+      service: newBooking.service,
+      category: newBooking.category,
     });
   }
 
   const responseData = {
     booking: formatBooking(newBooking, 'customer'),
-    dispatch: { status: 'DISPATCHED', eligibleWorkersCount: eligibleWorkers.length },
+    dispatch: {
+      status: eligibleWorkers.length > 0 ? 'DISPATCHED' : 'AWAITING_ASSIGNMENT',
+      eligibleWorkersCount: eligibleWorkers.length,
+    },
     priceBreakdown: newBooking.priceBreakdown,
   };
 
@@ -6701,11 +6739,6 @@ async function handleCreateBooking(req, res) {
       );
     } catch (e) {}
   }
-
-  broadcastToWorkers({
-    type: 'NEW_JOB_AVAILABLE',
-    booking: formatWorkerJob(newBooking, null),
-  });
 
   broadcastToAdmins({
     type: 'NEW_BOOKING_CREATED',
@@ -6955,9 +6988,14 @@ async function transitionBooking(bookingId, action, actor, payload = {}) {
         code: 'WORKER_SERVICE_AREA_UNAUTHORIZED',
       };
     }
-    const specializations = worker.services || ['AC Service & Repair'];
-    if (specializations.length > 0 && !specializations.includes(booking.service)) {
-      throw { status: 403, message: `You are not specialized in '${booking.service}'.` };
+    await getCachedService(booking.service).catch(() => null);
+    const catalogList = Array.from(serviceCatalogCache.values());
+    if (!categoryEligibility.isWorkerEligibleForBookingCategory(worker, booking, catalogList)) {
+      throw {
+        status: 403,
+        code: 'CATEGORY_NOT_APPROVED',
+        message: `You are not approved or qualified for '${booking.service}' (${booking.category || 'Uncategorized'}).`,
+      };
     }
     if (String(booking.providerId) === String(worker._id) || String(booking.providerId) === String(actor.sub)) {
       return booking; // Idempotent duplicate accept by same worker
@@ -9775,23 +9813,30 @@ app.get('/api/worker/jobs', authRequired, requireRoles('worker'), async (req, re
     return res.status(403).json({ error: 'Your account is deactivated or suspended.' });
   }
 
-  const workerSpecializations = workerUser.services && workerUser.services.length ? workerUser.services : ['AC Service & Repair'];
   const workerIds = [req.auth.sub, workerUser.customId, workerUser.employeeId, workerUser._id.toString()].filter(Boolean);
 
   const assignedPromise = Booking.find(
     buildWorkerBookingQuery(workerUser, { status: { $nin: ['CANCELLED', 'Cancelled'] } })
   ).sort({ createdAt: -1 }).lean();
 
-  const unassignedPromise = workerUser.online !== false
+  const { approvedTokens } = categoryEligibility.getWorkerApprovedQualifications(workerUser);
+  const areaValid = isWorkerServiceAreaValid(workerUser);
+
+  const unassignedPromise = workerUser.online !== false && approvedTokens.size > 0 && areaValid
     ? Booking.find({
         providerId: null,
-        service: { $in: workerSpecializations },
         status: { $in: ['Pending', 'PENDING', 'Requested', 'SEARCHING_WORKER', 'CONFIRMED', 'Confirmed'] },
         declinedByWorkers: { $nin: workerIds },
       }).sort({ createdAt: -1 }).lean()
     : Promise.resolve([]);
 
-  const [assignedBookings, unassignedOffers] = await Promise.all([assignedPromise, unassignedPromise]);
+  await getCachedService(null).catch(() => null);
+  const catalogList = Array.from(serviceCatalogCache.values());
+
+  const [assignedBookings, rawUnassigned] = await Promise.all([assignedPromise, unassignedPromise]);
+  const unassignedOffers = rawUnassigned.filter(b =>
+    categoryEligibility.isWorkerEligibleForBookingCategory(workerUser, b, catalogList)
+  );
 
   const allBookings = [...assignedBookings, ...unassignedOffers];
   const jobs = allBookings.map(b => formatWorkerJob(b, workerUser));
@@ -9809,9 +9854,12 @@ app.get('/api/worker/jobs/:id', authRequired, requireRoles('worker'), async (req
     return res.status(403).json({ error: 'Unauthorized.' });
   }
 
-  const workerSpecializations = workerUser.services || [];
-  const isAssigned = booking.providerId === req.auth.sub;
-  const isEligibleOffer = !booking.providerId && workerSpecializations.includes(booking.service);
+  await getCachedService(booking.service).catch(() => null);
+  const catalogList = Array.from(serviceCatalogCache.values());
+  const isAssigned = booking.providerId === req.auth.sub || booking.providerId === workerUser._id.toString();
+  const isEligibleOffer = !booking.providerId &&
+    isWorkerServiceAreaValid(workerUser) &&
+    categoryEligibility.isWorkerEligibleForBookingCategory(workerUser, booking, catalogList);
 
   if (!isAssigned && !isEligibleOffer) {
     return res.status(403).json({ error: 'Unauthorized to view this job.' });
@@ -11033,6 +11081,10 @@ app.get('/api/notifications/public-config', async (req, res) => {
             role: w.role,
             online: w.online,
             services: w.services || [],
+    approvedServices: w.approvedServices || [],
+    approvedCategories: w.approvedCategories || [],
+    categorySkills: w.categorySkills || [],
+    skillsManaged: Boolean(w.skillsManaged),
             approvedServices: w.approvedServices || [],
             fcmTokensCount: Array.isArray(w.fcmTokens) ? w.fcmTokens.length : 0,
           })),
@@ -11635,6 +11687,10 @@ async function handleGetAdminMetrics(req, res) {
       phone: w.phone,
       employeeId: w.employeeId,
       services: w.services || [],
+    approvedServices: w.approvedServices || [],
+    approvedCategories: w.approvedCategories || [],
+    categorySkills: w.categorySkills || [],
+    skillsManaged: Boolean(w.skillsManaged),
       online: Boolean(w.online),
       ratingAvg: typeof w.ratingAvg === 'number' ? w.ratingAvg : 0,
       ratingCount: w.ratingCount || 0,
@@ -12625,6 +12681,10 @@ app.get('/api/admin/live-ops', authRequired, requireRoles('admin'), async (req, 
       phone: w.phone,
       employeeId: w.employeeId,
       services: w.services || [],
+    approvedServices: w.approvedServices || [],
+    approvedCategories: w.approvedCategories || [],
+    categorySkills: w.categorySkills || [],
+    skillsManaged: Boolean(w.skillsManaged),
       serviceArea: w.serviceArea || 'Bengaluru',
       ratingAvg: typeof w.ratingAvg === 'number' ? w.ratingAvg : null,
       status: w.status,
@@ -12699,6 +12759,10 @@ app.get('/api/admin/workers', authRequired, requireRoles('admin'), async (req, r
         status: w.status,
         kycStatus: w.kycStatus || 'pending',
         services: w.services || [],
+    approvedServices: w.approvedServices || [],
+    approvedCategories: w.approvedCategories || [],
+    categorySkills: w.categorySkills || [],
+    skillsManaged: Boolean(w.skillsManaged),
         serviceArea: w.serviceArea || 'Bengaluru',
         serviceRadiusKm: w.serviceRadiusKm || 15,
         ratingAvg: liveRatingAvg ? Number(liveRatingAvg) : null,
@@ -12781,8 +12845,11 @@ app.post('/api/admin/workers', authRequired, requireRoles('admin'), async (req, 
       role: 'worker',
       status: 'active',
       kycStatus: 'pending',
-      services: Array.isArray(services) && services.length ? services : ['AC Service & Repair'],
-      serviceArea: serviceArea || 'Indiranagar, Bengaluru',
+      services: Array.isArray(services) && services.length ? services : [],
+      approvedServices: Array.isArray(services) && services.length ? services : [],
+      approvedCategories: Array.isArray(req.body.approvedCategories) ? req.body.approvedCategories : [],
+      skillsManaged: true,
+      serviceArea: serviceArea || 'Cantonment, Thillai Nagar, Tiruchirappalli (Trichy)',
       serviceRadiusKm: Number(serviceRadiusKm) || 15,
       online: true,
       ratingAvg: null,
@@ -12963,25 +13030,54 @@ app.patch('/api/admin/workers/:id/kyc', authRequired, requireRoles('admin'), asy
 
 // ── Worker Specializations & Service Areas ────────────────────────────
 async function handleAdminWorkerServicesUpdate(req, res) {
-  const { services, serviceArea, serviceRadiusKm } = req.body;
+  const { services, approvedCategories, categorySkills, serviceArea, serviceRadiusKm } = req.body;
   userLookupCache.clear();
+  workerCandidateCache.clear();
   const worker = await findUserByIdOrIdentifier(req.params.id);
   if (!worker || !isWorkerRole(worker.role)) return res.status(404).json({ error: 'Worker not found.' });
 
-  if (Array.isArray(services)) {
-    worker.services = services;
-    worker.approvedServices = services;
-    worker.pendingServices = [];
+  if (Array.isArray(categorySkills)) {
+    const normalizedSkills = categorySkills
+      .filter(s => s && s.categoryName)
+      .map(s => ({
+        categoryId: s.categoryId || null,
+        categoryName: String(s.categoryName).trim(),
+        active: s.active !== false,
+        approved: Boolean(s.approved),
+        services: Array.isArray(s.services) ? s.services.map(x => String(x).trim()).filter(Boolean) : [],
+        approvedAt: s.approved ? (s.approvedAt || new Date()) : null,
+        approvedBy: s.approved ? (s.approvedBy || req.auth.sub) : null,
+      }));
+    worker.categorySkills = normalizedSkills;
+    const activeApproved = normalizedSkills.filter(s => s.approved && s.active);
+    worker.approvedCategories = activeApproved.map(s => s.categoryName);
+    worker.approvedServices = Array.from(new Set(activeApproved.flatMap(s => s.services)));
+    worker.services = Array.from(new Set(normalizedSkills.flatMap(s => s.services)));
+    worker.pendingServices = normalizedSkills.filter(s => !s.approved).map(s => s.categoryName);
+    worker.skillsManaged = true;
+  } else {
+    if (Array.isArray(services)) {
+      worker.services = services;
+      worker.approvedServices = services;
+      worker.pendingServices = [];
+      worker.skillsManaged = true;
+    }
+    if (Array.isArray(approvedCategories)) {
+      worker.approvedCategories = approvedCategories.map(c => String(c).trim()).filter(Boolean);
+      worker.skillsManaged = true;
+    }
   }
   if (serviceArea) worker.serviceArea = serviceArea;
   if (serviceRadiusKm) worker.serviceRadiusKm = Number(serviceRadiusKm);
   await worker.save();
   userLookupCache.clear();
+  workerCandidateCache.clear();
 
   await logFinancialAudit('ADMIN_WORKER_SPECIALIZATIONS_UPDATE', worker.customId || worker._id.toString(), req.auth.sub, 'admin', 0, {
     workerName: worker.name,
     services: worker.services,
     approvedServices: worker.approvedServices,
+    approvedCategories: worker.approvedCategories,
     serviceArea: worker.serviceArea,
     serviceRadiusKm: worker.serviceRadiusKm,
   });
@@ -12991,6 +13087,29 @@ async function handleAdminWorkerServicesUpdate(req, res) {
 
 app.patch('/api/admin/workers/:id/services', authRequired, requireRoles('admin'), handleAdminWorkerServicesUpdate);
 app.patch('/api/admin/workers/:id/specializations', authRequired, requireRoles('admin'), handleAdminWorkerServicesUpdate);
+app.patch('/api/admin/workers/:id/skills', authRequired, requireRoles('admin'), handleAdminWorkerServicesUpdate);
+
+app.get('/api/admin/workers/:id/skills', authRequired, requireRoles('admin'), async (req, res) => {
+  const worker = await findUserByIdOrIdentifier(req.params.id);
+  if (!worker || !isWorkerRole(worker.role)) return res.status(404).json({ error: 'Worker not found.' });
+  const [categories, services] = await Promise.all([
+    Category.find({ active: { $ne: false } }).sort({ sortOrder: 1, name: 1 }).lean(),
+    Service.find({ active: { $ne: false } }).sort({ displayOrder: 1, name: 1 }).lean(),
+  ]);
+  return res.json({
+    workerId: worker.customId || worker._id.toString(),
+    skillsManaged: Boolean(worker.skillsManaged),
+    approvedCategories: worker.approvedCategories || [],
+    approvedServices: worker.approvedServices || [],
+    pendingServices: worker.pendingServices || [],
+    categorySkills: worker.categorySkills || [],
+    catalog: categories.map(cat => ({
+      categoryId: cat._id.toString(),
+      categoryName: cat.name,
+      services: services.filter(s => s.category === cat.name).map(s => ({ id: s.customId || s._id.toString(), name: s.name })),
+    })),
+  });
+});
 
 // Approve Pending Worker Specializations
 app.patch('/api/admin/workers/:id/services/approve', authRequired, requireRoles('admin'), async (req, res) => {
@@ -13013,8 +13132,10 @@ app.patch('/api/admin/workers/:id/services/approve', authRequired, requireRoles(
   worker.approvedServices = Array.from(approvedSet);
   worker.services = Array.from(allServicesSet);
   worker.pendingServices = (worker.pendingServices || []).filter(s => !approvedSet.has(s));
+  worker.skillsManaged = true;
   await worker.save();
   userLookupCache.clear();
+  workerCandidateCache.clear();
 
   await logFinancialAudit('ADMIN_WORKER_SERVICES_APPROVED', worker.customId || worker._id.toString(), req.auth.sub, 'admin', 0, {
     workerName: worker.name,
@@ -13035,7 +13156,7 @@ app.patch('/api/admin/workers/:id/status', authRequired, requireRoles('admin'), 
   user.status = req.body.status || user.status;
   await user.save();
   userLookupCache.clear();
-  await user.save();
+  workerCandidateCache.clear();
 
   await logFinancialAudit('ADMIN_WORKER_STATUS_UPDATE', user.customId || user._id.toString(), req.auth.sub, 'admin', 0, {
     workerName: user.name,
@@ -13060,6 +13181,10 @@ function formatWorkerProfile(w) {
     status: w.status,
     kycStatus: w.kycStatus || 'pending',
     services: w.services || [],
+    approvedServices: w.approvedServices || [],
+    approvedCategories: w.approvedCategories || [],
+    categorySkills: w.categorySkills || [],
+    skillsManaged: Boolean(w.skillsManaged),
     serviceArea: w.serviceArea || 'Bengaluru',
     serviceRadiusKm: w.serviceRadiusKm || 15,
     ratingAvg: typeof w.ratingAvg === 'number' ? w.ratingAvg : null,
@@ -13092,7 +13217,36 @@ async function handleAdminWorkerProfileUpdate(req, res) {
   if (email) worker.email = email;
   if (phone) worker.phone = phone;
   if (employeeId) worker.employeeId = employeeId;
-  if (Array.isArray(services)) worker.services = services;
+  if (Array.isArray(req.body.categorySkills)) {
+    const normalizedSkills = req.body.categorySkills
+      .filter(s => s && s.categoryName)
+      .map(s => ({
+        categoryId: s.categoryId || null,
+        categoryName: String(s.categoryName).trim(),
+        active: s.active !== false,
+        approved: Boolean(s.approved),
+        services: Array.isArray(s.services) ? s.services.map(x => String(x).trim()).filter(Boolean) : [],
+        approvedAt: s.approved ? (s.approvedAt || new Date()) : null,
+        approvedBy: s.approved ? (s.approvedBy || req.auth.sub) : null,
+      }));
+    worker.categorySkills = normalizedSkills;
+    const activeApproved = normalizedSkills.filter(s => s.approved && s.active);
+    worker.approvedCategories = activeApproved.map(s => s.categoryName);
+    worker.approvedServices = Array.from(new Set(activeApproved.flatMap(s => s.services)));
+    worker.services = Array.from(new Set(normalizedSkills.flatMap(s => s.services)));
+    worker.skillsManaged = true;
+  } else {
+    if (Array.isArray(services)) {
+      worker.services = services;
+      worker.approvedServices = services;
+      worker.pendingServices = [];
+      worker.skillsManaged = true;
+    }
+    if (Array.isArray(req.body.approvedCategories)) {
+      worker.approvedCategories = req.body.approvedCategories.map(c => String(c).trim()).filter(Boolean);
+      worker.skillsManaged = true;
+    }
+  }
   if (serviceArea !== undefined) worker.serviceArea = serviceArea;
   if (serviceRadiusKm !== undefined) worker.serviceRadiusKm = Number(serviceRadiusKm);
   if (kycStatus) worker.kycStatus = kycStatus;
@@ -13103,6 +13257,8 @@ async function handleAdminWorkerProfileUpdate(req, res) {
   }
 
   await worker.save();
+  userLookupCache.clear();
+  workerCandidateCache.clear();
 
   await logFinancialAudit('ADMIN_WORKER_PROFILE_UPDATE', worker.customId || worker._id.toString(), req.auth.sub, 'admin', 0, {
     workerName: worker.name,
@@ -13757,6 +13913,10 @@ app.get('/api/admin/bookings/:id/eligible-workers', authRequired, requireRoles('
         availabilityStatus: 'Available',
         matchedSkill: matchedSkill,
         services: w.services || [],
+    approvedServices: w.approvedServices || [],
+    approvedCategories: w.approvedCategories || [],
+    categorySkills: w.categorySkills || [],
+    skillsManaged: Boolean(w.skillsManaged),
         approvedServices: qualifications,
         serviceArea: w.serviceArea || 'Bengaluru',
         ratingAvg: w.ratingAvg || null,
@@ -17108,36 +17268,38 @@ app.post('/api/admin/service-areas/test-location', authRequired, requireRoles('a
 
 // ── 8. SYSTEM HEALTH & OBSERVABILITY ──────────────────────────────────
 app.get(['/health', '/api/health', '/api/healthz'], async (req, res) => {
-  const mem = process.memoryUsage();
   const dbHealth = getDbHealth();
+  const liveness = !isShuttingDown;
+  const readiness = !isShuttingDown && dbHealth.isConnected;
 
-  let registeredUsers = undefined;
-  let totalBookings = undefined;
-
-  // Only run collection counts if explicitly requested via ?metrics=true (avoids DB load on mobile launch probes)
-  if (req.query.metrics === 'true' && dbHealth.isConnected) {
-    try {
-      registeredUsers = await User.countDocuments();
-      totalBookings = await Booking.countDocuments();
-    } catch (e) {}
-  }
-
-  res.json({
-    status: dbHealth.isConnected ? 'ok' : 'degraded',
-    database: dbHealth,
-    liveness: true,
-    readiness: dbHealth.isConnected,
-    service: 'HomeStepIn Core API (MongoDB Persistent)',
-    version: '2.0.0-production',
-    uptimeSeconds: Math.round(process.uptime()),
+  res.status(liveness ? 200 : 503).json({
+    status: readiness ? 'ok' : 'degraded',
+    liveness,
+    readiness,
+    service: 'HomeStepIn Core API',
     timestamp: new Date().toISOString(),
-    metrics: {
-      memoryRssMb: Math.round(mem.rss / (1024 * 1024)),
-      heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
-      registeredUsers,
-      totalBookings,
-      activeWebSocketRooms: roomSockets.size,
+  });
+});
+
+app.get('/ready', async (req, res) => {
+  const mainDbHealth = getDbHealth();
+  const financeDbHealth = getFinanceDbHealth();
+  const stateHealth = sharedState.getSharedStateHealth();
+  const mainReady = Boolean(mainDbHealth && mainDbHealth.isConnected);
+  const financeReady = Boolean(financeDbHealth && financeDbHealth.isConnected);
+  const redisReady = !stateHealth.multiInstanceRequired || stateHealth.redisConnected;
+  const ready = !isShuttingDown && mainReady && financeReady && redisReady;
+
+  return res.status(ready ? 200 : 503).json({
+    status: ready ? 'ready' : 'not_ready',
+    readiness: ready,
+    shuttingDown: isShuttingDown,
+    checks: {
+      mainDb: mainReady,
+      financeDb: financeReady,
+      sharedState: redisReady,
     },
+    timestamp: new Date().toISOString(),
   });
 });
 
@@ -17203,7 +17365,7 @@ async function startServer() {
       { role: 'worker', $or: [{ serviceArea: { $regex: /bengaluru|bangalore/i } }, { serviceArea: null }, { serviceArea: '' }] },
       { $set: { serviceArea: 'Cantonment, Thillai Nagar, Tiruchirappalli (Trichy)' } }
     ).catch(err => console.warn('[Worker ServiceArea Migration Warning]:', err.message));
-    if (process.env.NODE_ENV !== 'production' || process.env.SEED_DATABASE === 'true') {
+    if (process.env.SEED_DATABASE === 'true') {
       await seedDatabase();
     }
     await backfillLegacyCompletedBookings().catch(err => console.warn('[Backfill Warning]:', err));
@@ -17229,7 +17391,18 @@ async function startServer() {
       console.warn(`[FCM Service Warning] Not initialized at startup: ${fcmStartupStatus.error || 'missing FCM credentials'}`);
     }
 
-    setupWebSocketServer(server);
+    await sharedState.initSharedState({
+      onWsRoomBroadcast: (roomName, payload) => broadcastToRoom(roomName, payload, null, false),
+      onWsUsersBroadcast: (userIds, payload) => broadcastToUsers(userIds, payload, null, false),
+      onCacheInvalidate: (scope) => {
+        if (scope === 'catalog') invalidateCatalogCache(false);
+        else if (scope === 'serviceArea' && typeof invalidateServiceAreaCache === 'function') {
+          invalidateServiceAreaCache();
+        }
+      },
+    });
+
+    wssInstance = setupWebSocketServer(server);
 
     server.on('error', err => {
       if (err.code === 'EADDRINUSE') {
@@ -17252,11 +17425,36 @@ async function startServer() {
 
 // ── Graceful Shutdown Handler ─────────────────────────────────────────
 async function handleGracefulShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   console.log(`[HomeStepIn Server] Received ${signal}. Starting graceful shutdown...`);
   try {
-    if (serverInstance) serverInstance.close();
+    clearInterval(outboxInterval);
+    clearInterval(reconcileInterval);
+
+    if (wssInstance) {
+      try {
+        wssInstance.clients.forEach((ws) => {
+          try { ws.close(1001, 'Server shutting down'); } catch (_) {}
+        });
+        wssInstance.close();
+      } catch (_) {}
+    }
+
+    if (serverInstance) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 5000);
+        serverInstance.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+
+    await sharedState.closeSharedState();
+    await disconnectFinanceDb();
     await disconnectDb();
-    console.log('[HomeStepIn Server] Database disconnected cleanly. Exiting.');
+    console.log('[HomeStepIn Server] Connections closed cleanly. Exiting.');
     process.exit(0);
   } catch (err) {
     console.error('[HomeStepIn Server] Error during graceful shutdown:', err);
